@@ -14,7 +14,7 @@ import {
 import { WorkerDaemon } from '../src/worker/daemon.js';
 import { LocalToolExecutor } from '../src/worker/tool-executor.js';
 
-function createFixtureRepo(baseDir: string): { repoDir: string; outsideFile: string } {
+function createFixtureRepo(baseDir: string): { repoDir: string; escapePath: string } {
   const repoDir = path.join(baseDir, 'repo-b');
   const outsideFile = path.join(baseDir, 'outside-secret.txt');
   fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
@@ -62,10 +62,19 @@ function createFixtureRepo(baseDir: string): { repoDir: string; outsideFile: str
 
   fs.writeFileSync(path.join(repoDir, 'src', 'script.py'), 'def hello():\n    return 42\n');
 
-  // Create symlink pointing outside repo root
-  fs.symlinkSync(outsideFile, path.join(repoDir, 'src', 'escape-link.ts'));
-
-  return { repoDir, outsideFile };
+  const link = path.join(repoDir, 'src', 'escape-link.ts');
+  try {
+    fs.symlinkSync(outsideFile, link);
+    return { repoDir, escapePath: 'src/escape-link.ts' };
+  } catch (err) {
+    if (process.platform !== 'win32' || (err as NodeJS.ErrnoException).code !== 'EPERM') throw err;
+    // Windows junctions exercise the same boundary without requiring Developer Mode.
+    const outsideDir = path.join(baseDir, 'outside');
+    fs.mkdirSync(outsideDir);
+    fs.copyFileSync(outsideFile, path.join(outsideDir, 'secret.ts'));
+    fs.symlinkSync(outsideDir, link, 'junction');
+    return { repoDir, escapePath: 'src/escape-link.ts/secret.ts' };
+  }
 }
 
 describe('v0.4 Remote Read-Only MCP Tools (P0 Local Executor + P1/P2 Dual-Machine + P3 AST & Audit)', () => {
@@ -81,7 +90,7 @@ describe('v0.4 Remote Read-Only MCP Tools (P0 Local Executor + P1/P2 Dual-Machin
   it('P0: LocalToolExecutor enforces path/symlink jail, secret blocking, DLP-before-search, version check & TS AST find_symbol', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'coord-v04-p0-'));
     cleanups.push(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
-    const { repoDir } = createFixtureRepo(tmpDir);
+    const { repoDir, escapePath } = createFixtureRepo(tmpDir);
 
     const executor = new LocalToolExecutor([
       {
@@ -109,7 +118,7 @@ describe('v0.4 Remote Read-Only MCP Tools (P0 Local Executor + P1/P2 Dual-Machin
       'C:\\Windows\\System32\\cmd.exe',
       '\\\\server\\share\\file.ts',
       'src/index.ts:ads',
-      'src/escape-link.ts',
+      escapePath,
       '.env',
       '.git/HEAD',
       'node_modules/pkg/index.js',

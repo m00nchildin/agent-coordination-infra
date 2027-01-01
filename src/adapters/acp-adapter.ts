@@ -44,6 +44,7 @@ interface ActiveAcpRun {
   pendingPermissions: Map<string, PendingAcpPermission>;
   nextRequestId: number;
   sessionId?: string;
+  cleanup?: Promise<void>;
   terminated: boolean;
   cancelled: boolean;
   stderrLines: string[];
@@ -251,31 +252,24 @@ export class AcpAdapter implements AgentAdapter {
           const stopReason = typeof res.stopReason === 'string' ? res.stopReason : undefined;
           // If stopReason is present (ACP v1 end-of-turn response), finalize the run
           if (stopReason !== undefined) {
-            runState.terminated = true;
-            this.runs.delete(spec.runId);
             if (stopReason === 'cancelled') {
-              onEvent({ type: 'cancelled', reason: 'ACP session cancelled' });
-            } else {
-              onEvent({
-                type: 'completed',
-                summary: `ACP turn completed (stopReason=${stopReason})`,
-                tokens: typeof res.tokens === 'number' ? res.tokens : undefined
-              });
+              return this.finishRun(runState, { type: 'cancelled', reason: 'ACP session cancelled' });
             }
-            void terminateProcessTree(runState.child, 500);
+            return this.finishRun(runState, {
+              type: 'completed',
+              summary: `ACP turn completed (stopReason=${stopReason})`,
+              tokens: typeof res.tokens === 'number' ? res.tokens : undefined
+            });
           }
         })
         .catch((err) => {
           if (runState.terminated || runState.cancelled) return;
-          runState.terminated = true;
-          this.runs.delete(spec.runId);
-          onEvent({
+          return this.finishRun(runState, {
             type: 'failed',
             errorCode: 'ACP_PROMPT_FAILED',
             message: err instanceof Error ? err.message : String(err),
             errorSignature: 'ERR_ACP_PROMPT'
           });
-          void terminateProcessTree(runState.child, 500);
         });
     } catch (err) {
       await this.cancel(handle, 500);
@@ -335,12 +329,23 @@ export class AcpAdapter implements AgentAdapter {
     });
   }
 
+  private async finishRun(runState: ActiveAcpRun, event: AdapterEvent): Promise<void> {
+    if (runState.terminated) return;
+    runState.terminated = true;
+    this.rejectPendingRequests(runState, new Error('ACP turn ended'));
+    // A terminal event lets callers remove the workspace immediately, including on Windows.
+    runState.cleanup = terminateProcessTree(runState.child, 500);
+    await runState.cleanup;
+    this.runs.delete(runState.handle.runId);
+    runState.onEvent(event);
+  }
+
   public async cancel(handle: AdapterHandle, gracePeriodMs = 1500): Promise<void> {
     const runState = this.runs.get(handle.runId);
     if (!runState) return;
+    if (runState.cleanup) return runState.cleanup;
     runState.cancelled = true;
     runState.terminated = true;
-    this.runs.delete(handle.runId);
 
     try {
       if (runState.sessionId) {
@@ -355,7 +360,9 @@ export class AcpAdapter implements AgentAdapter {
     }
 
     this.rejectPendingRequests(runState, new Error('ACP run cancelled'));
-    await terminateProcessTree(runState.child, gracePeriodMs);
+    runState.cleanup = terminateProcessTree(runState.child, gracePeriodMs);
+    await runState.cleanup;
+    this.runs.delete(handle.runId);
   }
 
   public async dispose(handle: AdapterHandle): Promise<void> {
@@ -588,14 +595,11 @@ export class AcpAdapter implements AgentAdapter {
       }
 
       if (updateKind === 'turn_completed' || updateKind === 'completed') {
-        runState.terminated = true;
-        this.runs.delete(runState.handle.runId);
-        runState.onEvent({
+        void this.finishRun(runState, {
           type: 'completed',
           summary: String(update.summary ?? 'ACP session completed'),
           tokens: typeof update.tokens === 'number' ? update.tokens : undefined
         });
-        void terminateProcessTree(runState.child, 500);
       }
     }
   }
