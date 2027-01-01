@@ -1252,6 +1252,17 @@ export class CoordinationStore {
     );
   }
 
+  public listMailboxMessagesForWorkflow(workflowId: string): MailboxMessageRecord[] {
+    return this.db
+      .prepare(
+        `SELECT m.* FROM mailbox_messages m
+         INNER JOIN tasks t ON m.task_id = t.id
+         WHERE t.workflow_id = ?
+         ORDER BY m.created_at ASC`
+      )
+      .all(workflowId) as MailboxMessageRecord[];
+  }
+
   public getWorkflowGraph(workflowId: string): WorkflowGraphSnapshot | undefined {
     const workflow = this.getWorkflow(workflowId);
     if (!workflow) return undefined;
@@ -1262,7 +1273,8 @@ export class CoordinationStore {
       runs: this.listRunsForWorkflow(workflowId),
       approvals: this.listApprovalsForWorkflow(workflowId),
       artifacts: this.listArtifacts(workflowId),
-      leases: this.listActiveResourceLeases(workflowId)
+      leases: this.listActiveResourceLeases(workflowId),
+      messages: this.listMailboxMessagesForWorkflow(workflowId)
     };
   }
 

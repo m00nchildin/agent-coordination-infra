@@ -171,6 +171,7 @@ export interface WorkflowGraphSnapshot {
   approvals: ApprovalRecord[];
   artifacts: ArtifactRecord[];
   leases: ResourceLeaseRecord[];
+  messages: MailboxMessageRecord[];
 }
 
 export const CreateWorkflowSchema = z.object({
