@@ -1,0 +1,156 @@
+# Agent Coordination Infra (v0.2 — Cross-Device & Universal ACP Edition)
+
+面向异构 Coding Agent 协作同一代码库的 **Headless 跨设备多 Agent 协同运行时控制面（Multi-Agent Coordination Runtime）**。基于 TypeScript + Node.js 22 LTS + Fastify + SQLite WAL 构建，完整覆盖 **v0.1 Phase 1～4** 单机高可靠内核、**v0.2 跨设备协同**（Windows / macOS / Linux 反向 WS Worker 注册、标签调度、断连对账与无共享磁盘 Git Patch 同步）以及 **通用 ACP（Agent Client Protocol）与 Claude Code 适配器扩展**。
+
+## 核心特性
+
+### v0.1 Phase 1～4（单机高可靠内核 + 异构 Agent + 工作空间与观测）
+- **SQLite WAL + `BEGIN IMMEDIATE`**：10 张核心表覆盖 Node、Workflow、Task DAG、Run、Mailbox、Event、Artifact、Resource Lease、Approval 与 Request Dedup。
+- **强幂等 + 单活跃 Run 互斥 + Fencing Token 防脑裂**：`(principal_id, request_id)` + 请求体 SHA-256 校验；所有终态更新校验 `fencing_token`；重启自动将残留活跃 Run 对账为 `INTERRUPTED`。
+- **无缺口断线回放 + 背压隔离**：`GaplessEventBus` 四步回放与 `4008 BACKPRESSURE_DISCONNECT` 慢消费者断连保护。
+- **持久化信箱与防失控治理**：`followUp`（按 `coalesceKey` 合并）、`steer`、`abort`（级联取消子任务树）；Token 预算熔断（`HALTED`）、错误循环熔断（`CIRCUIT_OPEN`）、单次原子审批。
+- **事务工作空间 + 零凭证 MCP + Web 观测面板**：Git Worktree 隔离、路径软租约冲突仲裁、白名单验证 Merge Gate 与一键回滚、`POST /mcp` 零凭证 Streamable HTTP MCP 端点、内置暗色观测控制台（`GET /ui`：因果 DAG、Diff 审查、审批弹窗、断点 Fork、实时节点在线数）。
+
+### v0.2 跨设备协同（Windows + macOS + Linux）
+- **反向 WebSocket 节点注册（`RemoteWsNodeTransport` + `CompositeNodeTransport`）**：Control Plane 暴露 `GET (WS) /v1/nodes/connect` 与 `GET /v1/nodes`；各设备上的 `WorkerDaemon` 主动外连注册（支持 Bearer Token 鉴权与自动重连），无需内网穿透或端口映射。
+- **基于 `selector` 的多节点调度器（`NodeScheduler`）**：按 `selector`（如 `{ os: 'win32', gpu: true }`、`{ os: 'darwin', arch: 'arm64' }` 或显式 `{ nodeId: 'win-desktop' }`）、Agent 能力与槽位负载（`active_slots / max_slots`）自动派发。
+- **心跳摘除与断连对账**：Worker 断线或心跳超时后自动标记 `OFFLINE`，将其残留活跃 Run 对账为 `INTERRUPTED`（`NODE_OFFLINE_RECONCILED`）并释放资源租约，旧节点重连发回的迟到事件由 `fencing_token` 拦截。
+- **跨设备无共享磁盘代码同步（`src/runtime/patch-sync.ts`）**：支持从远端 Worker 的 Worktree 导出含新建文件的统一补丁与 SHA-256 校验值（`exportWorktreePatch`），并在目标节点校验后原子应用（`applyPatchToWorktree`）进入 Merge Gate。
+
+### 丰富的异构 Adapter 层（含通用 ACP 协议 & Claude Code）
+- **`AcpAdapter`（通用 ACP 协议适配器，`agentType: "acp"`）**：完整实现 Agent Client Protocol 的 stdio JSON-RPC 2.0 生命周期（`initialize`、可选 `authenticate`、`session/new` / `session/load`、`session/prompt`、`session/cancel`、`session/update` 增量事件流）：
+  - **审批无缝桥接**：将 Agent 发出的 `session/request_permission` 回调自动映射为 Control Plane 原子 Approval，审批结果按 `allow_once` / `reject_once` 精确回传。
+  - **Worktree 沙箱文件代理**：响应 `fs/read_text_file` 与 `fs/write_text_file` 客户端回调，并在 Worktree 根目录内做路径越界校验（拒绝目录穿越并返回 JSON-RPC 错误码 `-32001`）。
+  - **支持任意兼容 ACP 的 Agent**：无需新增代码，通过 `adapterConfig`（`command` / `args` / `mcpServers` / `authMethodId`）或注册自定义别名 `new AcpAdapter('gemini-acp')` 即可接入 Gemini CLI（`--experimental-acp`）、Goose、Zed ACP Agent 等。
+- **`ClaudeCodeAdapter`（`agentType: "claude-code"`）**：基于 `claude -p --output-format stream-json --verbose --include-partial-messages`（支持 `--input-format stream-json` 与 `--resume` 会话续接），自动捕获 `session_id`、流式解析 `stream_event` / `assistant` / `user` / `result`，并校验 `result.is_error` 防误判成功。
+- **`CodexAdapter`（`agentType: "codex"`）**：双向 JSON-RPC 2.0 与审批回调。
+- **`PiAdapter`（`agentType: "pi"`）**：JSONL 子进程驱动。
+- **跨平台进程树清理（`src/adapters/process-utils.ts`）**：所有子进程适配器统一复用 `terminateProcessTree`，在 POSIX 下杀进程组（`-pgid`），在 Windows 下使用 `taskkill /PID <pid> /T /F` 彻底回收子进程树。
+
+## 快速开始
+
+前置要求：**Node.js >= 20 LTS**（推荐 Node 22 LTS）与 **Git**。
+
+```bash
+# 1. 安装依赖
+npm install
+
+# 2. 类型检查、全量测试（6 个测试套件，共 14 组用例）与编译
+npm run typecheck
+npm test
+npm run build
+
+# 3. 运行基准压测
+npm run bench
+
+# 4. 启动 Control Plane（默认监听 http://127.0.0.1:4600）
+COORD_HOST=0.0.0.0 COORD_PORT=4600 COORD_API_TOKEN=your-secret npm run dev
+```
+
+### 跨设备启动 Worker Daemon 示例（例如 Tailscale / 局域网）
+
+在 **Windows 台式机** 上连接控制面：
+```powershell
+npm run worker -- --control-plane ws://<控制面IP>:4600/v1/nodes/connect --node-id win-desktop --token your-secret --max-slots 4 --labels '{"gpu":true}'
+```
+
+在 **MacBook** 上连接同一个控制面：
+```bash
+npm run worker -- --control-plane ws://<控制面IP>:4600/v1/nodes/connect --node-id mac-laptop --token your-secret --max-slots 4
+```
+
+### 派发 ACP / Claude Code 任务示例
+
+```json
+POST /v1/tasks
+{
+  "workflowId": "<workflow_id>",
+  "title": "用 Gemini CLI (ACP) 审查并修复 auth 模块",
+  "agentType": "acp",
+  "prompt": "检查 src/auth.ts 的边界条件并补充单元测试",
+  "selector": { "os": "win32" },
+  "adapterConfig": {
+    "command": "gemini",
+    "args": ["--experimental-acp"],
+    "mcpServers": [
+      { "name": "coord-plane", "type": "http", "url": "http://127.0.0.1:4600/mcp" }
+    ]
+  }
+}
+```
+
+## 控制面 API 一览
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `GET` | `/` 或 `/ui` | 极简 Web 观测面板（DAG / Nodes / Diff / 审批 / 断点 Fork） |
+| `GET` | `/v1/health` | 健康检查（v0.2.0 `hybrid-control-plane`） |
+| `GET` | `/v1/nodes` | 列出所有本地与远程 Worker 节点状态、标签、槽位与心跳 |
+| `GET (WS)` | `/v1/nodes/connect` | 远程 Worker 反向注册、心跳与事件回传 WS 通道 |
+| `GET` / `POST` | `/v1/workflows` | 列出 / 创建 Workflow（支持 `Idempotency-Key`） |
+| `GET` | `/v1/workflows/:id/graph` | 获取完整因果图快照（Tasks / Deps / Runs / Approvals / Artifacts / Leases） |
+| `GET` | `/v1/workflows/:id/events` | 分页拉取有序因果事件（`?afterSeq=0&limit=500`） |
+| `GET` / `POST` | `/v1/workflows/:id/artifacts` | 查询 / 发布不可变版本化 Artifact |
+| `GET` / `POST` / `DELETE` | `/v1/leases` / `/v1/leases/:key` | 查询 / 申请 / 释放路径软租约 |
+| `POST` | `/v1/tasks` | 创建 DAG Task 并由 `NodeScheduler` 调度派发 Run |
+| `POST` | `/v1/tasks/:id/runs` | 为已有 Task 启动新 Run（已有活跃 Run 返回 `409`） |
+| `POST` | `/v1/tasks/:id/fork` | 断点 Fork：从指定 Task / `forkAfterSeq` 派生新任务并派发 |
+| `POST` | `/v1/tasks/:id/mailbox` | 投递 `followUp` / `steer` / `abort` 消息 |
+| `POST` | `/v1/tasks/:id/cancel` | 递归级联取消 Task 及所有子任务 |
+| `GET` | `/v1/runs/:id/diff` | 获取指定 Run 的 Git Worktree 变更文件与 Diff |
+| `POST` | `/v1/approvals/:id/decision` | 原子提交 `APPROVED` / `DENIED` 审批决策 |
+| `POST` | `/mcp` | 零凭证 Streamable HTTP MCP 端点（JSON-RPC 2.0） |
+| `GET (WS)` | `/v1/ws` | 无缺口增量事件流（`workflow.subscribe` + `4008` 背压保护） |
+
+## 实测压测报告（`npm run bench`）
+
+测试环境：`Node.js v22.14.0` · `linux/x64` · SQLite WAL (`synchronous = NORMAL`, `BEGIN IMMEDIATE`)。
+
+| 基准项 | 样本规模 | 总耗时 | 吞吐量 | 延迟分位 / 一致性 |
+| :--- | :---: | :---: | :---: | :--- |
+| **SQLite WAL 事件写入（`BEGIN IMMEDIATE`）** | 10,000 events | 415.9 ms | **24,043 ops/sec** | p50 = 0.034 ms, p95 = 0.047 ms, p99 = 0.068 ms |
+| **10,000 事件无缺口回放（`GaplessEventBus`）** | 10,001 events | 21.8 ms | **458,318 events/sec** | 0 缺口、0 重复 |
+| **写接口幂等去重校验（`request_dedup`）** | 1,000 requests | 30.8 ms | **32,498 ops/sec** | SHA-256 指纹强一致 |
+| **路径软租约仲裁（`resource_leases`）** | 1,000 ops | 202.3 ms | **4,943 ops/sec** | 含前缀冲突扫描与事件落库 |
+
+## 目录结构
+
+```text
+agent-coordination-infra/
+├── sql/schema.sql                      # 10 张核心表 SQLite WAL DDL
+├── scripts/benchmark.ts                # 实测压测脚本（npm run bench）
+├── src/
+│   ├── index.ts                        # Control Plane 入口（CompositeNodeTransport + 心跳巡检）
+│   ├── protocol/types.ts               # 状态机枚举、AppError、Zod Schema 与 Node/Event 协议
+│   ├── store/
+│   │   ├── schema.ts                   # 内嵌 DDL
+│   │   └── database.ts                 # CoordinationStore（WAL / 幂等 / CAS / Nodes / Leases / Artifacts）
+│   ├── events/event-bus.ts             # GaplessEventBus（四步无缺口回放 + 4008 背压）
+│   ├── adapters/
+│   │   ├── types.ts                    # AgentAdapter 与 NodeTransport 抽象
+│   │   ├── process-utils.ts            # 跨平台进程树终止（POSIX -pgid / Windows taskkill /T /F）
+│   │   ├── fake-adapter.ts             # 7 场景混沌测试桩
+│   │   ├── codex-adapter.ts            # Codex App Server 双向 JSON-RPC 2.0 适配器
+│   │   ├── pi-adapter.ts               # Pi RPC JSONL 子进程适配器
+│   │   ├── claude-code-adapter.ts      # Claude Code Headless stream-json 适配器
+│   │   └── acp-adapter.ts              # 通用 ACP 协议适配器（stdio JSON-RPC 2.0 + 审批 + 沙箱 FS）
+│   ├── transport/
+│   │   └── remote-ws-transport.ts      # RemoteWsNodeTransport + CompositeNodeTransport
+│   ├── worker/
+│   │   └── daemon.ts                   # 独立跨设备 WorkerDaemon（npm run worker）
+│   ├── runtime/
+│   │   ├── coordinator.ts              # CoordinatorRuntime + LocalNodeTransport
+│   │   ├── scheduler.ts                # NodeScheduler（selector 路由 + 槽位管理 + 心跳摘除）
+│   │   ├── workspace-manager.ts        # Git Worktree 隔离、软租约拦截、白名单 Merge Gate 与回滚
+│   │   └── patch-sync.ts               # 跨设备 SHA-256 Git Patch 导出与原子应用
+│   ├── mcp/mcp-server.ts               # 零凭证 Streamable HTTP MCP Server
+│   ├── ui/dashboard.ts                 # 极简 Web 观测面板（DAG / Nodes / Diff / 审批 / Fork）
+│   └── server/app.ts                   # Fastify HTTP + WebSocket 控制面路由
+└── tests/
+    ├── week1-reliability.test.ts       # Phase 1: 5 组可靠性与混沌验收测试
+    ├── phase2-adapters.test.ts         # Phase 2: Codex / Pi 异构适配与进程组清理测试
+    ├── phase3-workspace-mcp.test.ts    # Phase 3: Worktree / Lease / Merge Gate / MCP 测试
+    ├── phase4-ui-fork.test.ts          # Phase 4: Web 观测面板、图快照与断点 Fork 测试
+    ├── v02-cross-device.test.ts        # v0.2: 反向 WS 多设备调度、远端审批、断连对账与 Patch 同步测试
+    └── v02-adapters-acp-claude.test.ts # v0.2: 通用 ACP（审批 + 路径越界拦截）与 Claude Code 适配测试
+```

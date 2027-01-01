@@ -1,0 +1,335 @@
+import crypto from 'node:crypto';
+import Fastify, { type FastifyInstance } from 'fastify';
+import websocket from '@fastify/websocket';
+import { ZodError } from 'zod';
+import { registerMcpRoutes } from '../mcp/mcp-server.js';
+import {
+  AcquireLeaseSchema,
+  AppError,
+  ApprovalDecisionSchema,
+  CreateTaskSchema,
+  CreateWorkflowSchema,
+  DispatchRunSchema,
+  ForkTaskSchema,
+  MailboxEnqueueSchema,
+  PublishArtifactSchema,
+  WsSubscribeSchema
+} from '../protocol/types.js';
+import type { CoordinatorRuntime } from '../runtime/coordinator.js';
+import type { RemoteWsNodeTransport } from '../transport/remote-ws-transport.js';
+import { renderDashboardHtml } from '../ui/dashboard.js';
+
+export interface ServerOptions {
+  apiToken?: string;
+  remoteTransport?: RemoteWsNodeTransport;
+}
+
+export async function buildApp(
+  runtime: CoordinatorRuntime,
+  options: ServerOptions = {}
+): Promise<FastifyInstance> {
+  const app = Fastify({ logger: false });
+  await app.register(websocket);
+
+  // Bearer token authentication if configured
+  if (options.apiToken) {
+    app.addHook('onRequest', async (req, reply) => {
+      if (req.url === '/v1/health' || req.url === '/' || req.url === '/ui') return;
+      const auth = req.headers.authorization;
+      if (auth !== `Bearer ${options.apiToken}`) {
+        return reply.code(401).send({ code: 'UNAUTHORIZED', message: 'Invalid or missing token' });
+      }
+    });
+  }
+
+  app.setErrorHandler((err, _req, reply) => {
+    if (err instanceof AppError) {
+      return reply.code(err.statusCode).send({ code: err.code, message: err.message });
+    }
+    if (err instanceof ZodError) {
+      return reply.code(400).send({
+        code: 'VALIDATION_ERROR',
+        message: 'Invalid request payload',
+        issues: err.issues
+      });
+    }
+    return reply.code(500).send({ code: 'INTERNAL_ERROR', message: 'Unexpected internal error' });
+  });
+
+  // Minimal Web Observation Panel
+  app.get('/', async (_req, reply) => {
+    return reply.type('text/html; charset=utf-8').send(renderDashboardHtml());
+  });
+  app.get('/ui', async (_req, reply) => {
+    return reply.type('text/html; charset=utf-8').send(renderDashboardHtml());
+  });
+
+  app.get('/v1/health', async () => ({
+    status: 'ok',
+    version: '0.2.0',
+    mode: 'hybrid-control-plane'
+  }));
+
+
+  app.get('/v1/nodes', async () => {
+    return runtime.store.listNodes();
+  });
+
+  app.get('/v1/nodes/connect', { websocket: true }, (socket) => {
+    if (!options.remoteTransport) {
+      socket.close(1011, 'Remote worker transport not enabled');
+      return;
+    }
+    options.remoteTransport.attachWorkerSocket(socket);
+  });
+
+  app.get('/v1/workflows', async () => {
+    return runtime.store.listWorkflows(50);
+  });
+
+  app.post('/v1/workflows', async (req, reply) => {
+    const body = CreateWorkflowSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = runtime.createWorkflow({
+      principalId,
+      requestId,
+      ...body
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.get<{ Params: { id: string } }>('/v1/workflows/:id', async (req, reply) => {
+    const wf = runtime.store.getWorkflow(req.params.id);
+    if (!wf) {
+      return reply.code(404).send({ code: 'WORKFLOW_NOT_FOUND', message: 'Workflow not found' });
+    }
+    return wf;
+  });
+
+  app.get<{ Params: { id: string } }>('/v1/workflows/:id/graph', async (req, reply) => {
+    const graph = runtime.store.getWorkflowGraph(req.params.id);
+    if (!graph) {
+      return reply.code(404).send({ code: 'WORKFLOW_NOT_FOUND', message: 'Workflow not found' });
+    }
+    return graph;
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { afterSeq?: string; limit?: string } }>(
+    '/v1/workflows/:id/events',
+    async (req, reply) => {
+      const wf = runtime.store.getWorkflow(req.params.id);
+      if (!wf) {
+        return reply.code(404).send({ code: 'WORKFLOW_NOT_FOUND', message: 'Workflow not found' });
+      }
+      const afterSeq = Number(req.query.afterSeq ?? 0);
+      const limit = Math.min(1000, Number(req.query.limit ?? 500));
+      return runtime.store.listEventsAfter(req.params.id, afterSeq, limit);
+    }
+  );
+
+  app.get<{ Params: { id: string } }>('/v1/workflows/:id/artifacts', async (req, reply) => {
+    const wf = runtime.store.getWorkflow(req.params.id);
+    if (!wf) {
+      return reply.code(404).send({ code: 'WORKFLOW_NOT_FOUND', message: 'Workflow not found' });
+    }
+    return runtime.store.listArtifacts(req.params.id);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/workflows/:id/artifacts', async (req, reply) => {
+    const body = PublishArtifactSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const sha256 =
+      body.sha256 ??
+      crypto
+        .createHash('sha256')
+        .update(body.content ?? body.uri)
+        .digest('hex');
+
+    const res = runtime.publishArtifact({
+      principalId,
+      requestId,
+      workflowId: req.params.id,
+      taskId: body.taskId,
+      runId: body.runId,
+      fencingToken: body.fencingToken,
+      name: body.name,
+      uri: body.uri,
+      sha256
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.get<{ Querystring: { workflowId?: string } }>('/v1/leases', async (req) => {
+    return runtime.store.listActiveResourceLeases(req.query.workflowId);
+  });
+
+  app.post('/v1/leases', async (req, reply) => {
+    const body = AcquireLeaseSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = runtime.acquireResourceLease({
+      principalId,
+      requestId,
+      ...body
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.delete<{ Params: { key: string }; Querystring: { runId?: string } }>(
+    '/v1/leases/:key',
+    async (req) => {
+      const released = runtime.releaseResourceLease(decodeURIComponent(req.params.key), req.query.runId);
+      return { released };
+    }
+  );
+
+  app.post('/v1/tasks', async (req, reply) => {
+    const body = CreateTaskSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = await runtime.createAndDispatchTask({
+      principalId,
+      requestId,
+      ...body
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/tasks/:id/runs', async (req, reply) => {
+    const body = DispatchRunSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = await runtime.dispatchNewRunForTask({
+      principalId,
+      requestId,
+      taskId: req.params.id,
+      ...body
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/tasks/:id/fork', async (req, reply) => {
+    const body = ForkTaskSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = await runtime.forkTask({
+      principalId,
+      requestId,
+      sourceTaskId: req.params.id,
+      ...body
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/tasks/:id/mailbox', async (req, reply) => {
+    const body = MailboxEnqueueSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = await runtime.sendMailboxMessage({
+      principalId,
+      requestId,
+      taskId: req.params.id,
+      ...body
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/tasks/:id/cancel', async (req) => {
+    const cancelledRunIds = await runtime.cancelTaskCascade(req.params.id);
+    return { cancelledRunIds };
+  });
+
+  app.get<{ Params: { id: string } }>('/v1/runs/:id/diff', async (req) => {
+    return runtime.getRunDiff(req.params.id);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/approvals/:id/decision', async (req, reply) => {
+    const body = ApprovalDecisionSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const requestId = req.headers['idempotency-key']
+      ? String(req.headers['idempotency-key'])
+      : undefined;
+
+    const res = await runtime.resolveApproval({
+      principalId,
+      requestId,
+      approvalId: req.params.id,
+      decision: body.decision
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  // Zero-Credential Streamable HTTP MCP Server
+  registerMcpRoutes(app, runtime);
+
+  app.get('/v1/ws', { websocket: true }, (socket) => {
+    let unsubscribe: (() => void) | undefined;
+
+    socket.on('message', (raw: Buffer | ArrayBuffer | Buffer[]) => {
+      try {
+        const text = Array.isArray(raw)
+          ? Buffer.concat(raw).toString('utf8')
+          : raw instanceof ArrayBuffer
+            ? Buffer.from(raw).toString('utf8')
+            : raw.toString('utf8');
+        const parsed = WsSubscribeSchema.parse(JSON.parse(text));
+        unsubscribe?.();
+        const sub = runtime.eventBus.subscribe(
+          {
+            workflowId: parsed.workflowId,
+            afterSeq: parsed.afterSeq
+          },
+          {
+            send(event) {
+              if (socket.readyState === socket.OPEN) {
+                socket.send(JSON.stringify(event));
+              }
+            },
+            close(code, reason) {
+              if (socket.readyState === socket.OPEN) {
+                socket.close(code, reason);
+              }
+            }
+          }
+        );
+        unsubscribe = sub.unsubscribe;
+      } catch (err) {
+        socket.send(
+          JSON.stringify({
+            type: 'error',
+            message: err instanceof Error ? err.message : 'Invalid subscribe frame'
+          })
+        );
+      }
+    });
+
+    socket.on('close', () => {
+      unsubscribe?.();
+    });
+  });
+
+  return app;
+}
