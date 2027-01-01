@@ -49,7 +49,7 @@ describe('v0.3 Intranet Governance: Agent Cards, PolicyEngine, Caller Budgets, D
   afterEach(async () => {
     await transport.shutdown();
     store.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
 
   it('1. Registers Agent Cards, gates cross-team consultation behind owner Approval, enforces Caller Budgets & DLP redaction', async () => {

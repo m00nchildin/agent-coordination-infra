@@ -189,8 +189,9 @@ export class WorkspaceManager {
     const allowSet = allowedBinaries ? new Set(allowedBinaries) : this.defaultAllowedBinaries;
 
     for (const spec of commands) {
-      const bin = path.basename(spec.command);
-      if (!allowSet.has(spec.command) && !allowSet.has(bin)) {
+      const bin = path.win32.basename(spec.command);
+      const normalizedBin = bin.replace(/\.(exe|cmd|bat)$/i, '').toLowerCase();
+      if (!allowSet.has(spec.command) && !allowSet.has(bin) && !allowSet.has(normalizedBin)) {
         throw new AppError(
           400,
           'VERIFICATION_COMMAND_REJECTED',
