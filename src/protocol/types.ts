@@ -238,3 +238,60 @@ export const WsSubscribeSchema = z.object({
   workflowId: z.string().min(1),
   afterSeq: z.number().int().min(0).default(0)
 });
+
+// ============================================================================
+// v0.3 Intranet Governance: Agent Cards, Caller Budgets & Consultation
+// ============================================================================
+
+export type AgentVisibility = 'PUBLIC' | 'TEAM' | 'APPROVAL_REQUIRED';
+
+export interface AgentCardRecord {
+  id: string;
+  node_id: string;
+  owner_uid: string;
+  team: string;
+  agent_type: string;
+  display_name: string;
+  description: string;
+  repos_json: string;
+  visibility: AgentVisibility;
+  read_only: number;
+  max_concurrency: number;
+  updated_at: number;
+}
+
+export interface CallerBudgetRecord {
+  principal_id: string;
+  team: string;
+  daily_token_limit: number;
+  used_tokens: number;
+  window_date: string;
+  updated_at: number;
+}
+
+export const RegisterAgentCardSchema = z.object({
+  id: z.string().min(1),
+  nodeId: z.string().min(1).default('local-worker'),
+  ownerUid: z.string().min(1),
+  team: z.string().min(1),
+  agentType: z.string().min(1).default('acp'),
+  displayName: z.string().min(1),
+  description: z.string().min(1),
+  repos: z.array(z.string()).default([]),
+  visibility: z.enum(['PUBLIC', 'TEAM', 'APPROVAL_REQUIRED']).default('TEAM'),
+  readOnly: z.boolean().default(true),
+  maxConcurrency: z.number().int().min(1).max(64).default(4)
+});
+
+export const UpsertCallerBudgetSchema = z.object({
+  principalId: z.string().min(1),
+  team: z.string().min(1).default('default'),
+  dailyTokenLimit: z.number().int().min(1)
+});
+
+export const ConsultAgentSchema = z.object({
+  question: z.string().min(1),
+  workflowId: z.string().min(1).optional(),
+  callerTeam: z.string().optional(),
+  adapterConfig: z.record(z.unknown()).default({})
+});

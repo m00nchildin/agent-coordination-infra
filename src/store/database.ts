@@ -2,7 +2,10 @@ import crypto from 'node:crypto';
 import Database from 'better-sqlite3';
 import { SCHEMA_SQL } from './schema.js';
 import {
+  type AgentCardRecord,
+  type AgentVisibility,
   AppError,
+  type CallerBudgetRecord,
   type ApprovalDecision,
   type ApprovalRecord,
   type ArtifactRecord,
@@ -1395,4 +1398,159 @@ export class CoordinationStore {
       return { reconciledRunIds, events };
     });
   }
+
+  // =========================================================================
+  // v0.3 Intranet Governance: Agent Cards & Caller Budgets
+  // =========================================================================
+
+  public upsertAgentCard(params: {
+    id: string;
+    nodeId: string;
+    ownerUid: string;
+    team: string;
+    agentType: string;
+    displayName: string;
+    description: string;
+    repos: string[];
+    visibility: AgentVisibility;
+    readOnly: boolean;
+    maxConcurrency: number;
+  }): AgentCardRecord {
+    const now = Date.now();
+    this.immediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO agent_cards (
+            id, node_id, owner_uid, team, agent_type, display_name, description,
+            repos_json, visibility, read_only, max_concurrency, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            node_id = excluded.node_id,
+            owner_uid = excluded.owner_uid,
+            team = excluded.team,
+            agent_type = excluded.agent_type,
+            display_name = excluded.display_name,
+            description = excluded.description,
+            repos_json = excluded.repos_json,
+            visibility = excluded.visibility,
+            read_only = excluded.read_only,
+            max_concurrency = excluded.max_concurrency,
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          params.id,
+          params.nodeId,
+          params.ownerUid,
+          params.team,
+          params.agentType,
+          params.displayName,
+          params.description,
+          JSON.stringify(params.repos),
+          params.visibility,
+          params.readOnly ? 1 : 0,
+          params.maxConcurrency,
+          now
+        );
+    });
+    return this.getAgentCard(params.id)!;
+  }
+
+  public getAgentCard(id: string): AgentCardRecord | undefined {
+    return this.db
+      .prepare(`SELECT * FROM agent_cards WHERE id = ?`)
+      .get(id) as AgentCardRecord | undefined;
+  }
+
+  public listAgentCards(filter?: {
+    team?: string;
+    nodeId?: string;
+    query?: string;
+  }): AgentCardRecord[] {
+    let rows = this.db
+      .prepare(`SELECT * FROM agent_cards ORDER BY team ASC, id ASC`)
+      .all() as AgentCardRecord[];
+    if (filter?.team) {
+      const t = filter.team.toLowerCase();
+      rows = rows.filter((r) => r.team.toLowerCase() === t);
+    }
+    if (filter?.nodeId) {
+      rows = rows.filter((r) => r.node_id === filter.nodeId);
+    }
+    if (filter?.query) {
+      const q = filter.query.toLowerCase();
+      rows = rows.filter(
+        (r) =>
+          r.id.toLowerCase().includes(q) ||
+          r.display_name.toLowerCase().includes(q) ||
+          r.description.toLowerCase().includes(q) ||
+          r.team.toLowerCase().includes(q) ||
+          r.repos_json.toLowerCase().includes(q)
+      );
+    }
+    return rows;
+  }
+
+  public deleteAgentCard(id: string): boolean {
+    const res = this.db.prepare(`DELETE FROM agent_cards WHERE id = ?`).run(id);
+    return res.changes > 0;
+  }
+
+  private todayDateStr(): string {
+    return new Date().toISOString().slice(0, 10);
+  }
+
+  public upsertCallerBudget(params: {
+    principalId: string;
+    team: string;
+    dailyTokenLimit: number;
+  }): CallerBudgetRecord {
+    const now = Date.now();
+    const today = this.todayDateStr();
+    this.immediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO caller_budgets (principal_id, team, daily_token_limit, used_tokens, window_date, updated_at)
+           VALUES (?, ?, ?, 0, ?, ?)
+           ON CONFLICT(principal_id) DO UPDATE SET
+             team = excluded.team,
+             daily_token_limit = excluded.daily_token_limit,
+             used_tokens = CASE WHEN caller_budgets.window_date = excluded.window_date THEN caller_budgets.used_tokens ELSE 0 END,
+             window_date = excluded.window_date,
+             updated_at = excluded.updated_at`
+        )
+        .run(params.principalId, params.team, params.dailyTokenLimit, today, now);
+    });
+    return this.getCallerBudget(params.principalId)!;
+  }
+
+  public getCallerBudget(principalId: string): CallerBudgetRecord | undefined {
+    const row = this.db
+      .prepare(`SELECT * FROM caller_budgets WHERE principal_id = ?`)
+      .get(principalId) as CallerBudgetRecord | undefined;
+    if (!row) return undefined;
+    const today = this.todayDateStr();
+    if (row.window_date !== today) {
+      this.immediateTx(() => {
+        this.db
+          .prepare(`UPDATE caller_budgets SET used_tokens = 0, window_date = ?, updated_at = ? WHERE principal_id = ?`)
+          .run(today, Date.now(), principalId);
+      });
+      return { ...row, used_tokens: 0, window_date: today };
+    }
+    return row;
+  }
+
+  public consumeCallerBudget(principalId: string, tokens: number): CallerBudgetRecord | undefined {
+    if (tokens <= 0) return this.getCallerBudget(principalId);
+    const existing = this.getCallerBudget(principalId);
+    if (!existing) return undefined;
+    const now = Date.now();
+    this.immediateTx(() => {
+      this.db
+        .prepare(`UPDATE caller_budgets SET used_tokens = used_tokens + ?, updated_at = ? WHERE principal_id = ?`)
+        .run(tokens, now, principalId);
+    });
+    return this.getCallerBudget(principalId);
+  }
+
 }

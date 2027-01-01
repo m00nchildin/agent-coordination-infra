@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { AppError, type ApprovalDecision } from '../protocol/types.js';
+import { isSensitiveFilename } from '../runtime/policy-engine.js';
 import { terminateProcessTree } from './process-utils.js';
 import type {
   AdapterCapabilities,
@@ -36,6 +37,8 @@ interface ActiveAcpRun {
   handle: AdapterHandle;
   child: ChildProcessWithoutNullStreams;
   cwd: string;
+  readOnly: boolean;
+  allowedPaths: string[];
   onEvent: (event: AdapterEvent) => void;
   pendingRequests: Map<string | number, PendingRpcRequest>;
   pendingPermissions: Map<string, PendingAcpPermission>;
@@ -113,10 +116,17 @@ export class AcpAdapter implements AgentAdapter {
       pgid: child.pid
     };
 
+    const readOnly = spec.adapterConfig.readOnly === true;
+    const allowedPaths = Array.isArray(spec.adapterConfig.allowedPaths)
+      ? spec.adapterConfig.allowedPaths.map((x) => String(x).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '')).filter(Boolean)
+      : [];
+
     const runState: ActiveAcpRun = {
       handle,
       child,
       cwd,
+      readOnly,
+      allowedPaths,
       onEvent,
       pendingRequests: new Map(),
       pendingPermissions: new Map(),
@@ -189,7 +199,7 @@ export class AcpAdapter implements AgentAdapter {
         protocolVersion: Number(spec.adapterConfig.protocolVersion ?? 1),
         clientInfo: { name: 'agent-coordination-infra', version: '0.2.0' },
         clientCapabilities: {
-          fs: { readTextFile: allowFs, writeTextFile: allowFs },
+          fs: { readTextFile: allowFs, writeTextFile: allowFs && !readOnly },
           terminal: false
         }
       });
@@ -457,6 +467,26 @@ export class AcpAdapter implements AgentAdapter {
           });
           return;
         }
+        const relPosix = path.relative(runState.cwd, safePath).replace(/\\/g, '/');
+        if (runState.readOnly && isSensitiveFilename(relPosix)) {
+          this.sendRaw(runState, {
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32003, message: 'Access denied: sensitive file blocked by read-only policy' }
+          });
+          return;
+        }
+        if (
+          runState.allowedPaths.length > 0 &&
+          !runState.allowedPaths.some((prefix) => relPosix === prefix || relPosix.startsWith(`${prefix}/`))
+        ) {
+          this.sendRaw(runState, {
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32001, message: 'Access denied: path outside allowed read-only scope' }
+          });
+          return;
+        }
         try {
           const content = fs.readFileSync(safePath, 'utf8');
           this.sendRaw(runState, { jsonrpc: '2.0', id: msg.id, result: { content } });
@@ -471,6 +501,14 @@ export class AcpAdapter implements AgentAdapter {
       }
 
       if (msg.method === 'fs/write_text_file') {
+        if (runState.readOnly) {
+          this.sendRaw(runState, {
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32002, message: 'Access denied: agent is running in read-only sandbox mode' }
+          });
+          return;
+        }
         const safePath = this.resolveSafeWorkspacePath(runState.cwd, String(params.path ?? ''));
         if (!safePath) {
           this.sendRaw(runState, {

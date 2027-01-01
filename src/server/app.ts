@@ -7,6 +7,9 @@ import {
   AcquireLeaseSchema,
   AppError,
   ApprovalDecisionSchema,
+  ConsultAgentSchema,
+  RegisterAgentCardSchema,
+  UpsertCallerBudgetSchema,
   CreateTaskSchema,
   CreateWorkflowSchema,
   DispatchRunSchema,
@@ -280,6 +283,53 @@ export async function buildApp(
       decision: body.decision
     });
     return reply.code(res.statusCode).send(res.data);
+  });
+
+
+  // v0.3 Intranet Governance: Agent Cards, Consultation & Caller Budgets
+  app.get<{ Querystring: { team?: string; nodeId?: string; q?: string } }>('/v1/agents', async (req) => {
+    return runtime.store.listAgentCards({
+      team: req.query.team,
+      nodeId: req.query.nodeId,
+      query: req.query.q
+    });
+  });
+
+  app.post('/v1/agents', async (req, reply) => {
+    const body = RegisterAgentCardSchema.parse(req.body);
+    const card = runtime.store.upsertAgentCard(body);
+    return reply.code(201).send(card);
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/agents/:id/consult', async (req, reply) => {
+    const body = ConsultAgentSchema.parse(req.body);
+    const principalId = String(req.headers['x-principal-id'] ?? 'default');
+    const callerTeam = body.callerTeam ?? (req.headers['x-caller-team'] ? String(req.headers['x-caller-team']) : undefined);
+    const requestId = req.headers['idempotency-key'] ? String(req.headers['idempotency-key']) : undefined;
+
+    const res = await runtime.consultAgent({
+      principalId,
+      callerTeam,
+      requestId,
+      agentCardId: req.params.id,
+      question: body.question,
+      workflowId: body.workflowId,
+      adapterConfig: body.adapterConfig
+    });
+    return reply.code(res.statusCode).send(res.data);
+  });
+
+  app.post('/v1/budgets', async (req, reply) => {
+    const body = UpsertCallerBudgetSchema.parse(req.body);
+    return reply.code(201).send(runtime.store.upsertCallerBudget(body));
+  });
+
+  app.get<{ Params: { principalId: string } }>('/v1/budgets/:principalId', async (req, reply) => {
+    const budget = runtime.store.getCallerBudget(req.params.principalId);
+    if (!budget) {
+      return reply.code(404).send({ code: 'BUDGET_NOT_FOUND', message: 'Caller budget not configured' });
+    }
+    return budget;
   });
 
   // Zero-Credential Streamable HTTP MCP Server

@@ -111,6 +111,32 @@ const MCP_TOOLS: McpToolDefinition[] = [
         coalesceKey: { type: 'string' }
       }
     }
+  },
+  {
+    name: 'coord_list_agent_cards',
+    description: 'Discover registered intranet domain/service Agent Cards by team or keyword.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        team: { type: 'string' },
+        query: { type: 'string' }
+      }
+    }
+  },
+  {
+    name: 'coord_ask_agent',
+    description: 'Consult another team or domain Agent Card with automatic RBAC, caller budget, and read-only sandbox enforcement.',
+    inputSchema: {
+      type: 'object',
+      required: ['agentCardId', 'question'],
+      properties: {
+        agentCardId: { type: 'string' },
+        question: { type: 'string' },
+        callerPrincipalId: { type: 'string', default: 'mcp-caller' },
+        callerTeam: { type: 'string' },
+        workflowId: { type: 'string' }
+      }
+    }
   }
 ];
 
@@ -211,6 +237,24 @@ async function dispatchMcpTool(
   args: Record<string, unknown>
 ): Promise<unknown> {
   switch (name) {
+
+    case 'coord_list_agent_cards':
+      return runtime.store.listAgentCards({
+        team: typeof args.team === 'string' ? args.team : undefined,
+        query: typeof args.query === 'string' ? args.query : undefined
+      });
+
+    case 'coord_ask_agent': {
+      const res = await runtime.consultAgent({
+        principalId: typeof args.callerPrincipalId === 'string' ? args.callerPrincipalId : 'mcp-caller',
+        callerTeam: typeof args.callerTeam === 'string' ? args.callerTeam : undefined,
+        agentCardId: String(args.agentCardId ?? ''),
+        question: String(args.question ?? ''),
+        workflowId: typeof args.workflowId === 'string' ? args.workflowId : undefined
+      });
+      return res.data;
+    }
+
     case 'coord_list_workflows':
       return runtime.store.listWorkflows(Number(args.limit ?? 20));
 

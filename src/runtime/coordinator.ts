@@ -22,6 +22,7 @@ import {
   type WorkflowRecord
 } from '../protocol/types.js';
 import type { CoordinationStore, IdempotencyResult } from '../store/database.js';
+import { PolicyEngine, redactSensitiveText } from './policy-engine.js';
 import { NodeScheduler } from './scheduler.js';
 import { WorkspaceManager, type WorktreeDiffResult } from './workspace-manager.js';
 
@@ -122,6 +123,7 @@ export class CoordinatorRuntime {
   public readonly transport: NodeTransport;
   public readonly workspaceManager: WorkspaceManager;
   public readonly scheduler: NodeScheduler;
+  public readonly policyEngine = new PolicyEngine();
   private readonly errorLoopThreshold: number;
   private readonly deferredSpecs = new Map<string, DeferredTaskDispatchSpec>();
 
@@ -741,13 +743,17 @@ export class CoordinatorRuntime {
 
       // 2. Dispatch by event type
       if (event.type === 'message.delta') {
+        const dlp = redactSensitiveText(event.text);
         emitted.push(
           this.store.appendEventInTx({
             workflowId,
             taskId,
             runId,
             type: 'agent.message.delta',
-            payload: { text: event.text }
+            payload: {
+              text: dlp.redacted,
+              ...(dlp.findings.length > 0 ? { dlpRedacted: dlp.findings } : {})
+            }
           })
         );
         return;
@@ -838,7 +844,13 @@ export class CoordinatorRuntime {
           nextRunState: 'SUCCEEDED',
           nextTaskState: 'SUCCEEDED',
           eventType: 'run.completed',
-          eventPayload: { summary: event.summary }
+          eventPayload: (() => {
+            const dlp = redactSensitiveText(event.summary);
+            return {
+              summary: dlp.redacted,
+              ...(dlp.findings.length > 0 ? { dlpRedacted: dlp.findings } : {})
+            };
+          })()
         });
         if (ev) {
           this.store.releaseResourceLeasesForRunInTx(runId);
@@ -920,4 +932,154 @@ export class CoordinatorRuntime {
       }
     }
   }
+
+  /**
+   * v0.3 Intranet Cross-Team / Cross-Person Agent Consultation:
+   * - Resolves target Agent Card
+   * - Checks PolicyEngine (PUBLIC / TEAM / APPROVAL_REQUIRED) & Caller Daily Token Budget
+   * - Enforces read-only sandbox & allowedPaths from Agent Card
+   * - Automatically gates cross-team / restricted calls behind owner Approval when required
+   */
+  public async consultAgent(params: {
+    principalId: string;
+    callerTeam?: string;
+    requestId?: string;
+    agentCardId: string;
+    question: string;
+    workflowId?: string;
+    adapterConfig?: Record<string, unknown>;
+  }) {
+    const card = this.store.getAgentCard(params.agentCardId);
+    if (!card) {
+      throw new AppError(404, 'AGENT_CARD_NOT_FOUND', `Agent card "${params.agentCardId}" not found`);
+    }
+
+    this.policyEngine.assertCallerBudget(this.store, params.principalId, 1);
+    const decision = this.policyEngine.authorizeConsultation(
+      { principalId: params.principalId, team: params.callerTeam },
+      card
+    );
+    if (!decision.allowed) {
+      throw new AppError(403, 'CONSULTATION_DENIED', decision.reason);
+    }
+
+    let workflowId = params.workflowId;
+    if (!workflowId) {
+      const wf = this.createWorkflow({
+        principalId: params.principalId,
+        goal: `Consult [${card.display_name}]: ${params.question.slice(0, 120)}`,
+        maxDepth: 3,
+        maxTokens: 100_000,
+        ttlMs: 30 * 60 * 1000
+      });
+      workflowId = wf.data.id;
+    }
+
+    let repos: string[] = [];
+    try {
+      const parsed = JSON.parse(card.repos_json);
+      if (Array.isArray(parsed)) repos = parsed.map(String);
+    } catch {
+      repos = [];
+    }
+
+    const enforcedAdapterConfig: Record<string, unknown> = {
+      ...(params.adapterConfig ?? {}),
+      readOnly: card.read_only === 1,
+      allowedPaths: repos,
+      agentCardId: card.id
+    };
+
+    const consultationPrompt =
+      `[INTRANET CONSULTATION | caller=${params.principalId}${params.callerTeam ? ` team=${params.callerTeam}` : ''} | target=${card.id} | readOnly=${card.read_only === 1}]\n` +
+      `Please answer concisely with exact file/line/commit citations where applicable.\n` +
+      `Question: ${params.question}`;
+
+    if (decision.requiresApproval) {
+      // Create task & run gated by an explicit Owner Approval before execution
+      const taskId = `task-${crypto.randomUUID().slice(0, 8)}`;
+      const runId = `run-${crypto.randomUUID().slice(0, 8)}`;
+      const approvalId = `apr-${crypto.randomUUID().slice(0, 8)}`;
+      const emitted: StoredEvent[] = [];
+
+      const { task, run, approval } = this.store.immediateTx(() => {
+        const created = this.store.createTaskInTx({
+          id: taskId,
+          workflowId,
+          agentType: card.agent_type,
+          selector: { nodeId: card.node_id, agentCardId: card.id },
+          dependsOn: [],
+          maxTokens: 50_000
+        });
+        emitted.push(created.event);
+
+        const started = this.store.startRunInTx({
+          runId,
+          taskId,
+          nodeId: card.node_id
+        });
+        emitted.push(started.event);
+
+        const waitEv = this.store.transitionRunStateInTx({
+          runId: started.run.id,
+          fencingToken: started.run.fencing_token,
+          nextRunState: 'WAITING_APPROVAL',
+          nextTaskState: 'WAITING_APPROVAL',
+          eventType: 'run.waiting_approval',
+          eventPayload: { approvalId, reason: decision.reason, ownerUid: card.owner_uid }
+        });
+        if (waitEv) emitted.push(waitEv);
+
+        const aprRes = this.store.createApprovalInTx({
+          id: approvalId,
+          taskId,
+          runId: started.run.id,
+          actionSummary: `[Consultation Approval for ${card.owner_uid}] ${params.principalId} asks "${card.display_name}": ${params.question.slice(0, 140)}`,
+          expiresAt: Date.now() + 15 * 60 * 1000
+        });
+        emitted.push(aprRes.event);
+        return { task: started.task, run: started.run, approval: aprRes.approval };
+      });
+
+      for (const ev of emitted) this.eventBus.publish(ev);
+      return {
+        statusCode: 202,
+        data: {
+          status: 'WAITING_APPROVAL',
+          reason: decision.reason,
+          ownerUid: card.owner_uid,
+          workflowId,
+          task,
+          run,
+          approval
+        }
+      };
+    }
+
+    const dispatched = await this.createAndDispatchTask({
+      principalId: params.principalId,
+      requestId: params.requestId,
+      workflowId,
+      agentType: card.agent_type,
+      prompt: consultationPrompt,
+      selector: { nodeId: card.node_id, agentCardId: card.id },
+      dependsOn: [],
+      adapterConfig: enforcedAdapterConfig
+    });
+
+    // Deduct nominal consultation accounting (or real token consumption)
+    this.store.consumeCallerBudget(params.principalId, 100);
+
+    return {
+      statusCode: dispatched.statusCode,
+      data: {
+        status: 'DISPATCHED',
+        reason: decision.reason,
+        agentCard: card,
+        workflowId,
+        ...dispatched.data
+      }
+    };
+  }
+
 }

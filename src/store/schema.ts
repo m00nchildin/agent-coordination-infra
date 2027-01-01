@@ -145,4 +145,32 @@ CREATE TABLE IF NOT EXISTS request_dedup (
   expires_at    INTEGER NOT NULL,
   PRIMARY KEY (principal_id, request_id)
 );
+
+
+-- v0.3 Intranet Governance: Agent Cards & Caller Budgets
+CREATE TABLE IF NOT EXISTS agent_cards (
+  id              TEXT PRIMARY KEY,
+  node_id         TEXT NOT NULL,
+  owner_uid       TEXT NOT NULL,
+  team            TEXT NOT NULL,
+  agent_type      TEXT NOT NULL,
+  display_name    TEXT NOT NULL,
+  description     TEXT NOT NULL,
+  repos_json      TEXT NOT NULL DEFAULT '[]',
+  visibility      TEXT NOT NULL DEFAULT 'TEAM',
+  read_only       INTEGER NOT NULL DEFAULT 1,
+  max_concurrency INTEGER NOT NULL DEFAULT 4,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_agent_cards_team ON agent_cards(team);
+
+CREATE TABLE IF NOT EXISTS caller_budgets (
+  principal_id      TEXT PRIMARY KEY,
+  team              TEXT NOT NULL DEFAULT 'default',
+  daily_token_limit INTEGER NOT NULL,
+  used_tokens       INTEGER NOT NULL DEFAULT 0,
+  window_date       TEXT NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
 `;
