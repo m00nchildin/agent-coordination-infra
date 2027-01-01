@@ -10,6 +10,7 @@ export interface NodeSchedulerOptions {
 /**
  * Selects eligible ONLINE nodes based on task `selector` labels, agent capability,
  * and available slot capacity, and monitors remote node heartbeats for eviction.
+ * Always excludes `tools-only` nodes from general Agent Run scheduling.
  */
 export class NodeScheduler {
   private readonly store: CoordinationStore;
@@ -29,13 +30,22 @@ export class NodeScheduler {
     this.sweepIntervalMs = options.sweepIntervalMs ?? 10_000;
   }
 
+  private isToolsOnlyNode(node: NodeRecord): boolean {
+    const labels = this.parseLabels(node.labels_json);
+    if (labels.mode === 'tools-only') return true;
+    if (Array.isArray(labels.agents) && labels.agents.length === 0) return true;
+    return false;
+  }
+
   /**
    * Selects the best ONLINE node matching `selector` and supporting `agentType`.
    * Reserved metadata keys (such as `forkedFromTaskId`, `forkAfterSeq`, `stage`)
    * are ignored unless explicitly matching node labels.
    */
   public selectNode(selector: Record<string, unknown>, agentType: string): NodeRecord {
-    const nodes = this.store.listNodes().filter((n) => n.status === 'ONLINE');
+    const nodes = this.store
+      .listNodes()
+      .filter((n) => n.status === 'ONLINE' && !this.isToolsOnlyNode(n));
 
     // Explicit nodeId pin takes highest precedence
     if (typeof selector.nodeId === 'string' && selector.nodeId.length > 0) {
@@ -44,7 +54,7 @@ export class NodeScheduler {
         throw new AppError(
           503,
           'NO_ELIGIBLE_NODE',
-          `Pinned node "${selector.nodeId}" is not ONLINE`
+          `Pinned node "${selector.nodeId}" is not ONLINE or does not accept agent runs`
         );
       }
       if (pinned.active_slots >= pinned.max_slots) {

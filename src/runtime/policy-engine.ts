@@ -1,4 +1,5 @@
 import { AppError, type AgentCardRecord } from '../protocol/types.js';
+import type { RemoteToolOp, RemoteToolTargetRecord } from '../protocol/remote-tools.js';
 import type { CoordinationStore } from '../store/database.js';
 
 export interface CallerIdentity {
@@ -27,6 +28,21 @@ const SENSITIVE_FILENAME_PATTERNS = [
 export function isSensitiveFilename(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, '/');
   return SENSITIVE_FILENAME_PATTERNS.some((re) => re.test(normalized));
+}
+
+const HIGH_RISK_SECRET_PATTERNS = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/,
+  /\b(AKIA|ASIA)[0-9A-Z]{16}\b/,
+  /\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b/,
+  /\bsk-[A-Za-z0-9_-]{24,}\b/
+];
+
+/**
+ * Returns true if the content contains high-risk credentials that should cause
+ * a remote read-only tool to block the entire file from leaving Worker B.
+ */
+export function hasHighRiskSecret(input: string): boolean {
+  return HIGH_RISK_SECRET_PATTERNS.some((re) => re.test(input));
 }
 
 /**
@@ -88,6 +104,7 @@ export function redactSensitiveText(input: string): DlpRedactionResult {
  * Intranet Governance Policy Engine:
  * - Authorizes cross-person / cross-team Agent Card consultations
  * - Enforces per-caller daily Token budgets ("caller pays")
+ * - Authorizes v0.4 pre-authorized remote read-only tool targets (deny-by-default)
  */
 export class PolicyEngine {
   public authorizeConsultation(caller: CallerIdentity, card: AgentCardRecord): PolicyDecision {
@@ -143,5 +160,53 @@ export class PolicyEngine {
         `Caller "${principalId}" exceeded daily token budget (${budget.used_tokens}/${budget.daily_token_limit})`
       );
     }
+  }
+
+  /**
+   * v0.4 Remote Read-Only Tool Authorization:
+   * Deny-by-default. Requires enabled=1, allow_external_model=1, non-expired target,
+   * explicit principal or team grant, and allowed operation.
+   */
+  public authorizeRemoteToolTarget(
+    caller: CallerIdentity,
+    target: RemoteToolTargetRecord,
+    op?: RemoteToolOp,
+    now = Date.now()
+  ): { allowed: boolean; reason: string } {
+    if (target.enabled !== 1) {
+      return { allowed: false, reason: 'Target is disabled' };
+    }
+    if (target.allow_external_model !== 1) {
+      return { allowed: false, reason: 'Source export to caller model is not enabled for this target' };
+    }
+    if (target.expires_at !== null && target.expires_at <= now) {
+      return { allowed: false, reason: 'Target authorization has expired' };
+    }
+
+    let allowedPrincipals: string[] = [];
+    let allowedTeams: string[] = [];
+    let allowedOps: string[] = [];
+    try {
+      allowedPrincipals = JSON.parse(target.allowed_principals_json) as string[];
+      allowedTeams = JSON.parse(target.allowed_teams_json) as string[];
+      allowedOps = JSON.parse(target.allowed_ops_json) as string[];
+    } catch {
+      return { allowed: false, reason: 'Malformed target authorization policy' };
+    }
+
+    const principalMatch = allowedPrincipals.includes(caller.principalId);
+    const teamMatch =
+      Boolean(caller.team) &&
+      allowedTeams.some((t) => t.toLowerCase() === caller.team!.toLowerCase());
+
+    if (!principalMatch && !teamMatch) {
+      return { allowed: false, reason: 'Caller is not authorized for this target' };
+    }
+
+    if (op && !allowedOps.includes(op)) {
+      return { allowed: false, reason: `Operation "${op}" is not permitted on this target` };
+    }
+
+    return { allowed: true, reason: 'Authorized' };
   }
 }

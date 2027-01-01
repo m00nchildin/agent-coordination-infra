@@ -857,7 +857,19 @@ export function renderDashboardHtml(): string {
             <span>内网领域 Agent 目录（Agent Cards · v0.3）</span>
             <span class="muted" id="agent-cards-summary"></span>
           </div>
-          <div id="agent-cards-grid" class="fleet-grid" style="margin-bottom:0;"></div>
+          <div id="agent-cards-grid" class="fleet-grid"></div>
+
+          <div class="section-heading">
+            <span>远程只读工具目标（Remote MCP Tools · v0.4）</span>
+            <span class="muted" id="remote-targets-summary"></span>
+          </div>
+          <div id="remote-targets-grid" class="fleet-grid"></div>
+
+          <div class="section-heading">
+            <span>远程只读工具调用审计（零内容落盘 · v0.4）</span>
+            <span class="muted" id="remote-calls-summary"></span>
+          </div>
+          <div id="remote-calls-table" style="overflow-x:auto;"></div>
         </div>
       </section>
 
@@ -1218,12 +1230,16 @@ function summarizeEvent(ev) {
 
 async function refreshNodes() {
   try {
-    const [nodes, cards] = await Promise.all([
+    const [nodes, cards, remoteTargets, remoteCalls] = await Promise.all([
       api('/v1/nodes'),
-      api('/v1/agents').catch(() => [])
+      api('/v1/agents').catch(() => []),
+      api('/v1/remote-tools/targets').catch(() => []),
+      api('/v1/remote-tools/calls?limit=30').catch(() => [])
     ]);
     state.nodes = nodes;
     state.agentCards = cards;
+    state.remoteTargets = remoteTargets;
+    state.remoteCalls = remoteCalls;
     renderFleet();
     renderKpis();
     populateTraceFilters();
@@ -1467,6 +1483,72 @@ function renderFleet() {
         '</div>' +
       '</div>';
     }).join('');
+  }
+
+  // v0.4 Remote Read-Only MCP Tool Targets
+  const rtGrid = document.getElementById('remote-targets-grid');
+  const rtList = state.remoteTargets || [];
+  const rtSummary = document.getElementById('remote-targets-summary');
+  if (rtSummary) rtSummary.textContent = '共 ' + rtList.length + ' 个远程只读目标';
+  if (rtGrid) {
+    if (!rtList.length) {
+      rtGrid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;">尚未配置远程只读工具目标。可通过 <code>POST /v1/remote-tools/targets</code> 注册，供 <code>POST /mcp/remote</code> 只读调用。</div>';
+    } else {
+      rtGrid.innerHTML = rtList.map(t => {
+        const statusPill = t.enabled ? '<span class="pill s-SUCCEEDED">ENABLED</span>' : '<span class="pill s-FAILED">DISABLED</span>';
+        const extPill = t.allow_external_model ? '<span class="pill s-PENDING">EXTERNAL-MODEL OK</span>' : '<span class="pill s-DENIED">EXTERNAL-MODEL DENIED</span>';
+        return '<div class="node-card">' +
+          '<div class="node-head">' +
+            '<div>' +
+              '<div class="node-title" style="font-family:var(--mono);">' + escapeHtml(t.id) + '</div>' +
+              '<div class="node-sub" style="font-family:var(--mono);">node: ' + escapeHtml(t.node_id) + ' · repo: ' + escapeHtml(t.repo_id) + ' · owner: ' + escapeHtml(t.owner_uid) + '</div>' +
+            '</div>' +
+            statusPill +
+          '</div>' +
+          '<div class="node-row">' +
+            '<span class="device-chip">policy v' + escapeHtml(String(t.policy_version || 1)) + '</span>' +
+            extPill +
+          '</div>' +
+        '</div>';
+      }).join('');
+    }
+  }
+
+  // v0.4 Remote Read-Only MCP Tool Audit Calls
+  const rcBox = document.getElementById('remote-calls-table');
+  const rcList = state.remoteCalls || [];
+  const rcSummary = document.getElementById('remote-calls-summary');
+  if (rcSummary) rcSummary.textContent = '最近 ' + rcList.length + ' 条只读工具审计（仅元数据）';
+  if (rcBox) {
+    if (!rcList.length) {
+      rcBox.innerHTML = '<div class="empty-state">暂无远程只读工具调用审计记录。</div>';
+    } else {
+      rcBox.innerHTML = '<table style="width:100%;border-collapse:collapse;font-size:12px;font-family:var(--mono);">' +
+        '<thead><tr style="text-align:left;border-bottom:1px solid var(--border);color:var(--muted);">' +
+          '<th style="padding:6px 8px;">Request</th>' +
+          '<th style="padding:6px 8px;">Principal</th>' +
+          '<th style="padding:6px 8px;">Target</th>' +
+          '<th style="padding:6px 8px;">Op</th>' +
+          '<th style="padding:6px 8px;">Status</th>' +
+          '<th style="padding:6px 8px;">Latency</th>' +
+          '<th style="padding:6px 8px;">Bytes</th>' +
+          '<th style="padding:6px 8px;">Error</th>' +
+        '</tr></thead><tbody>' +
+        rcList.map(c => {
+          const pillCls = c.status === 'SUCCEEDED' ? 's-SUCCEEDED' : (c.status === 'DENIED' || c.status === 'FAILED' || c.status === 'TIMED_OUT' ? 's-FAILED' : 's-PENDING');
+          return '<tr style="border-bottom:1px solid var(--border);">' +
+            '<td style="padding:6px 8px;">' + escapeHtml(String(c.request_id || '').slice(0, 14)) + '</td>' +
+            '<td style="padding:6px 8px;">' + escapeHtml(c.principal_id || '') + '</td>' +
+            '<td style="padding:6px 8px;">' + escapeHtml(c.target_id || '') + '</td>' +
+            '<td style="padding:6px 8px;">' + escapeHtml(c.op || '') + '</td>' +
+            '<td style="padding:6px 8px;"><span class="pill ' + pillCls + '">' + escapeHtml(c.status || '') + '</span></td>' +
+            '<td style="padding:6px 8px;">' + (c.elapsed_ms != null ? escapeHtml(String(c.elapsed_ms)) + 'ms' : '-') + '</td>' +
+            '<td style="padding:6px 8px;">' + escapeHtml(String(c.returned_bytes || 0)) + ' B</td>' +
+            '<td style="padding:6px 8px;">' + escapeHtml(c.error_code || '-') + '</td>' +
+          </tr>';
+        }).join('') +
+        '</tbody></table>';
+    }
   }
 }
 

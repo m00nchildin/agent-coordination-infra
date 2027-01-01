@@ -6,6 +6,7 @@ import { FakeAdapter } from './adapters/fake-adapter.js';
 import { PiAdapter } from './adapters/pi-adapter.js';
 import { GaplessEventBus } from './events/event-bus.js';
 import { CoordinatorRuntime, LocalNodeTransport } from './runtime/coordinator.js';
+import { RemoteToolRouter } from './runtime/remote-tool-router.js';
 import { buildApp } from './server/app.js';
 import { CoordinationStore } from './store/database.js';
 import {
@@ -18,6 +19,9 @@ async function main(): Promise<void> {
   const host = process.env.COORD_HOST ?? '127.0.0.1';
   const port = Number(process.env.COORD_PORT ?? 4600);
   const apiToken = process.env.COORD_API_TOKEN;
+  const nodeTokens = process.env.COORD_NODE_TOKENS
+    ? (JSON.parse(process.env.COORD_NODE_TOKENS) as Record<string, string>)
+    : undefined;
 
   const store = new CoordinationStore(dbPath);
   const eventBus = new GaplessEventBus(store);
@@ -37,12 +41,30 @@ async function main(): Promise<void> {
   if (reconciled.length > 0) {
     console.log(`[startup] Reconciled ${reconciled.length} stale run(s) to INTERRUPTED`);
   }
+
+  const remoteToolRouter = new RemoteToolRouter(store, eventBus, remoteTransport, {
+    hmacSecret: process.env.COORD_DEDUP_HMAC_SECRET
+  });
+  const reconciledToolCalls = remoteToolRouter.startupReconcile();
+  if (reconciledToolCalls.length > 0) {
+    console.log(
+      `[startup] Reconciled ${reconciledToolCalls.length} unfinished remote tool call(s) to INTERRUPTED`
+    );
+  }
+
   runtime.scheduler.startHeartbeatMonitor();
 
-  const app = await buildApp(runtime, { apiToken, remoteTransport });
+  const app = await buildApp(runtime, {
+    apiToken,
+    nodeTokens,
+    remoteTransport,
+    remoteToolRouter
+  });
   await app.listen({ host, port });
-  console.log(`[ready] Agent Coordination Control Plane v0.2 listening on http://${host}:${port}`);
-  console.log(`[ready] UI: http://${host}:${port}/ui | MCP: http://${host}:${port}/mcp | Worker WS: ws://${host}:${port}/v1/nodes/connect`);
+  console.log(`[ready] Agent Coordination Control Plane v0.4 listening on http://${host}:${port}`);
+  console.log(
+    `[ready] UI: http://${host}:${port}/ui | MCP: http://${host}:${port}/mcp | Remote Read-Only MCP: http://${host}:${port}/mcp/remote | Worker WS: ws://${host}:${port}/v1/nodes/connect`
+  );
 
   const shutdown = async () => {
     runtime.scheduler.stopHeartbeatMonitor();

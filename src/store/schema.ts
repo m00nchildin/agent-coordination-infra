@@ -173,4 +173,82 @@ CREATE TABLE IF NOT EXISTS caller_budgets (
   window_date       TEXT NOT NULL,
   updated_at        INTEGER NOT NULL
 );
+
+-- v0.4 Remote Read-Only MCP Tools: Targets, Client Tokens, Audit Calls & Usage Quotas
+CREATE TABLE IF NOT EXISTS remote_tool_targets (
+  id                      TEXT PRIMARY KEY,
+  node_id                 TEXT NOT NULL,
+  repo_id                 TEXT NOT NULL,
+  owner_uid               TEXT NOT NULL,
+  description             TEXT NOT NULL,
+  allowed_principals_json TEXT NOT NULL DEFAULT '[]',
+  allowed_teams_json      TEXT NOT NULL DEFAULT '[]',
+  allowed_ops_json        TEXT NOT NULL DEFAULT '["list_files","search","read_file","find_symbol"]',
+  allow_external_model    INTEGER NOT NULL DEFAULT 0,
+  enabled                 INTEGER NOT NULL DEFAULT 0,
+  expires_at              INTEGER,
+  policy_version          INTEGER NOT NULL DEFAULT 1,
+  max_bytes_per_call      INTEGER NOT NULL DEFAULT 16384,
+  updated_at              INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_tool_targets_node ON remote_tool_targets(node_id);
+
+CREATE TABLE IF NOT EXISTS remote_tool_tokens (
+  id           TEXT PRIMARY KEY,
+  token_hash   TEXT NOT NULL UNIQUE,
+  principal_id TEXT NOT NULL,
+  team         TEXT NOT NULL DEFAULT 'default',
+  expires_at   INTEGER NOT NULL,
+  revoked_at   INTEGER,
+  created_at   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_tool_tokens_principal ON remote_tool_tokens(principal_id);
+
+CREATE TABLE IF NOT EXISTS remote_tool_calls (
+  request_id        TEXT PRIMARY KEY,
+  principal_id      TEXT NOT NULL,
+  team              TEXT NOT NULL DEFAULT 'default',
+  client_request_id TEXT,
+  args_hmac         TEXT,
+  target_id         TEXT NOT NULL,
+  node_id           TEXT,
+  repo_id           TEXT,
+  op                TEXT NOT NULL,
+  workflow_id       TEXT,
+  policy_version    INTEGER NOT NULL DEFAULT 0,
+  status            TEXT NOT NULL CHECK (status IN (
+                      'RECEIVED', 'AUTHORIZED', 'DISPATCHED',
+                      'SUCCEEDED', 'FAILED', 'TIMED_OUT', 'CANCELLED', 'DENIED', 'INTERRUPTED'
+                    )),
+  elapsed_ms        INTEGER NOT NULL DEFAULT 0,
+  scanned_bytes     INTEGER NOT NULL DEFAULT 0,
+  returned_bytes    INTEGER NOT NULL DEFAULT 0,
+  reserved_bytes    INTEGER NOT NULL DEFAULT 0,
+  error_code        TEXT,
+  settled           INTEGER NOT NULL DEFAULT 0,
+  usage_date        TEXT NOT NULL,
+  created_at        INTEGER NOT NULL,
+  finished_at       INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_remote_tool_calls_dedup
+  ON remote_tool_calls(principal_id, client_request_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_remote_tool_calls_inflight_node
+  ON remote_tool_calls(node_id, status);
+CREATE INDEX IF NOT EXISTS idx_remote_tool_calls_inflight_principal
+  ON remote_tool_calls(principal_id, status);
+CREATE INDEX IF NOT EXISTS idx_remote_tool_calls_created
+  ON remote_tool_calls(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS remote_tool_usage (
+  principal_id   TEXT NOT NULL,
+  window_key     TEXT NOT NULL,
+  request_count  INTEGER NOT NULL DEFAULT 0,
+  used_bytes     INTEGER NOT NULL DEFAULT 0,
+  reserved_bytes INTEGER NOT NULL DEFAULT 0,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (principal_id, window_key)
+);
 `;

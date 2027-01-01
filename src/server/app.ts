@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import websocket from '@fastify/websocket';
 import { ZodError } from 'zod';
-import { registerMcpRoutes } from '../mcp/mcp-server.js';
+import { registerMcpRoutes, registerRemoteMcpRoutes } from '../mcp/mcp-server.js';
+import {
+  IssueRemoteClientTokenSchema,
+  UpsertRemoteToolTargetSchema
+} from '../protocol/remote-tools.js';
 import {
   AcquireLeaseSchema,
   AppError,
@@ -19,12 +23,16 @@ import {
   WsSubscribeSchema
 } from '../protocol/types.js';
 import type { CoordinatorRuntime } from '../runtime/coordinator.js';
+import { RemoteToolRouter } from '../runtime/remote-tool-router.js';
 import type { RemoteWsNodeTransport } from '../transport/remote-ws-transport.js';
 import { renderDashboardHtml } from '../ui/dashboard.js';
 
 export interface ServerOptions {
   apiToken?: string;
+  /** Optional dedicated per-node tokens: { [nodeId]: token } for /v1/nodes/connect */
+  nodeTokens?: Record<string, string>;
   remoteTransport?: RemoteWsNodeTransport;
+  remoteToolRouter?: RemoteToolRouter;
 }
 
 export async function buildApp(
@@ -34,16 +42,56 @@ export async function buildApp(
   const app = Fastify({ logger: false });
   await app.register(websocket);
 
-  // Bearer token authentication if configured
-  if (options.apiToken) {
-    app.addHook('onRequest', async (req, reply) => {
-      if (req.url === '/v1/health' || req.url === '/' || req.url === '/ui') return;
+  const tokenToNodeId = new Map<string, string>();
+  if (options.nodeTokens) {
+    for (const [nodeId, token] of Object.entries(options.nodeTokens)) {
+      if (token) tokenToNodeId.set(token, nodeId);
+    }
+  }
+
+  // Path-dispatched authentication hook:
+  // - /mcp/remote uses its own revocable client token verifier (isolated from control-plane routes)
+  // - /v1/nodes/connect accepts dedicated per-node tokens OR legacy apiToken
+  // - All other routes preserve existing apiToken semantics (and reject /mcp/remote client tokens)
+  app.addHook('onRequest', async (req, reply) => {
+    const pathname = req.url.split('?')[0];
+    if (pathname === '/v1/health' || pathname === '/' || pathname === '/ui') return;
+
+    // /mcp/remote performs its own strict remote-client token verification
+    if (pathname === '/mcp/remote') return;
+
+    // /v1/nodes/connect accepts per-node credentials or apiToken
+    if (pathname === '/v1/nodes/connect') {
+      if (!options.apiToken && tokenToNodeId.size === 0) return;
       const auth = req.headers.authorization;
+      if (!auth || !auth.startsWith('Bearer ')) {
+        return reply.code(401).send({ code: 'UNAUTHORIZED', message: 'Invalid or missing worker token' });
+      }
+      const raw = auth.slice('Bearer '.length).trim();
+      if (tokenToNodeId.has(raw) || (options.apiToken && raw === options.apiToken)) {
+        return;
+      }
+      return reply.code(401).send({ code: 'UNAUTHORIZED', message: 'Invalid worker credential' });
+    }
+
+    // Explicitly block /mcp/remote client tokens from accessing any legacy control-plane route
+    const auth = req.headers.authorization;
+    if (auth && auth.startsWith('Bearer ')) {
+      const raw = auth.slice('Bearer '.length).trim();
+      if (raw.startsWith('aci_rt_')) {
+        return reply.code(403).send({
+          code: 'FORBIDDEN_TOKEN_SCOPE',
+          message: 'Remote read-only MCP client tokens may only access POST /mcp/remote'
+        });
+      }
+    }
+
+    if (options.apiToken) {
       if (auth !== `Bearer ${options.apiToken}`) {
         return reply.code(401).send({ code: 'UNAUTHORIZED', message: 'Invalid or missing token' });
       }
-    });
-  }
+    }
+  });
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof AppError) {
@@ -69,21 +117,26 @@ export async function buildApp(
 
   app.get('/v1/health', async () => ({
     status: 'ok',
-    version: '0.2.0',
+    version: '0.4.0',
     mode: 'hybrid-control-plane'
   }));
-
 
   app.get('/v1/nodes', async () => {
     return runtime.store.listNodes();
   });
 
-  app.get('/v1/nodes/connect', { websocket: true }, (socket) => {
+  app.get('/v1/nodes/connect', { websocket: true }, (socket, req) => {
     if (!options.remoteTransport) {
       socket.close(1011, 'Remote worker transport not enabled');
       return;
     }
-    options.remoteTransport.attachWorkerSocket(socket);
+    let boundNodeId: string | undefined;
+    const auth = req.headers.authorization;
+    if (auth && auth.startsWith('Bearer ')) {
+      const raw = auth.slice('Bearer '.length).trim();
+      boundNodeId = tokenToNodeId.get(raw);
+    }
+    options.remoteTransport.attachWorkerSocket(socket, boundNodeId);
   });
 
   app.get('/v1/workflows', async () => {
@@ -285,7 +338,6 @@ export async function buildApp(
     return reply.code(res.statusCode).send(res.data);
   });
 
-
   // v0.3 Intranet Governance: Agent Cards, Consultation & Caller Budgets
   app.get<{ Querystring: { team?: string; nodeId?: string; q?: string } }>('/v1/agents', async (req) => {
     return runtime.store.listAgentCards({
@@ -332,8 +384,72 @@ export async function buildApp(
     return budget;
   });
 
-  // Zero-Credential Streamable HTTP MCP Server
+  // =========================================================================
+  // v0.4 Remote Read-Only MCP Tools: Admin Target & Token Management + Audit
+  // =========================================================================
+
+  app.get<{ Querystring: { nodeId?: string } }>('/v1/remote-tools/targets', async (req) => {
+    return runtime.store.listRemoteToolTargets({ nodeId: req.query.nodeId });
+  });
+
+  app.post('/v1/remote-tools/targets', async (req, reply) => {
+    const body = UpsertRemoteToolTargetSchema.parse(req.body);
+    const target = runtime.store.upsertRemoteToolTarget(body);
+    return reply.code(201).send(target);
+  });
+
+  app.delete<{ Params: { id: string } }>('/v1/remote-tools/targets/:id', async (req, reply) => {
+    const disabled = runtime.store.disableRemoteToolTarget(req.params.id);
+    if (!disabled) {
+      return reply.code(404).send({ code: 'TARGET_NOT_FOUND', message: 'Remote tool target not found' });
+    }
+    return { disabled: true, id: req.params.id };
+  });
+
+  app.post('/v1/remote-tools/tokens', async (req, reply) => {
+    const body = IssueRemoteClientTokenSchema.parse(req.body);
+    const issued = runtime.store.issueRemoteToolToken(body);
+    return reply.code(201).send({
+      id: issued.record.id,
+      principalId: issued.record.principal_id,
+      team: issued.record.team,
+      expiresAt: issued.record.expires_at,
+      token: issued.token
+    });
+  });
+
+  app.post<{ Params: { id: string } }>('/v1/remote-tools/tokens/:id/revoke', async (req, reply) => {
+    const revoked = runtime.store.revokeRemoteToolToken(req.params.id);
+    if (!revoked) {
+      return reply.code(404).send({ code: 'TOKEN_NOT_FOUND', message: 'Token not found or already revoked' });
+    }
+    return { revoked: true, id: req.params.id };
+  });
+
+  app.get<{ Querystring: { principalId?: string; targetId?: string; nodeId?: string; limit?: string } }>(
+    '/v1/remote-tools/calls',
+    async (req) => {
+      return runtime.store.listRemoteToolCalls({
+        principalId: req.query.principalId,
+        targetId: req.query.targetId,
+        nodeId: req.query.nodeId,
+        limit: req.query.limit ? Number(req.query.limit) : 50
+      });
+    }
+  );
+
+  // Zero-Credential Streamable HTTP MCP Server (legacy /mcp)
   registerMcpRoutes(app, runtime);
+
+  // v0.4 Isolated Remote Read-Only MCP Server (POST /mcp/remote)
+  const remoteToolRouter =
+    options.remoteToolRouter ??
+    (options.remoteTransport
+      ? new RemoteToolRouter(runtime.store, runtime.eventBus, options.remoteTransport)
+      : undefined);
+  if (remoteToolRouter) {
+    registerRemoteMcpRoutes(app, remoteToolRouter, runtime.store);
+  }
 
   app.get('/v1/ws', { websocket: true }, (socket) => {
     let unsubscribe: (() => void) | undefined;

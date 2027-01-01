@@ -1,4 +1,4 @@
-# Agent Coordination Infra (v0.2 — Cross-Device & Universal ACP Edition)
+# Agent Coordination Infra (v0.4 — Remote Read-Only MCP Tools & Cross-Device Edition)
 
 面向异构 Coding Agent 协作同一代码库的 **Headless 跨设备多 Agent 协同运行时控制面（Multi-Agent Coordination Runtime）**。基于 TypeScript + Node.js 22 LTS + Fastify + SQLite WAL 构建，完整覆盖 **v0.1 Phase 1～4** 单机高可靠内核、**v0.2 跨设备协同**（Windows / macOS / Linux 反向 WS Worker 注册、标签调度、断连对账与无共享磁盘 Git Patch 同步）以及 **通用 ACP（Agent Client Protocol）与 Claude Code 适配器扩展**。
 
@@ -101,6 +101,87 @@ POST /v1/tasks
 | `POST` | `/v1/approvals/:id/decision` | 原子提交 `APPROVED` / `DENIED` 审批决策 |
 | `POST` | `/mcp` | 零凭证 Streamable HTTP MCP 端点（JSON-RPC 2.0） |
 | `GET (WS)` | `/v1/ws` | 无缺口增量事件流（`workflow.subscribe` + `4008` 背压保护） |
+
+## v0.4 远程只读 MCP 工具模式（A 控模型，B 纯工具）
+
+在 **v0.4** 中，设备 A 可以完全使用自己的 MCP 客户端与模型进行规划和回答，控制面提供独立的只读 MCP 入口 **`POST /mcp/remote`**（仅暴露 5 个只读工具：`coord_list_targets`、`coord_list_files`、`coord_search`、`coord_read_file`、`coord_find_symbol`），设备 B 以 **`--tools-only`** 模式运行（零模型调用、零 Agent 子进程、严格路径与 symlink 越界防护、先脱敏后搜索/切片、零文件内容落盘审计），且调用失败时绝不降级到 `coord_ask_agent`。
+
+### 1. 启动 Control Plane（含每节点独立 Worker Token）
+
+```bash
+COORD_HOST=0.0.0.0 COORD_PORT=4600 \
+  COORD_API_TOKEN=admin-secret \
+  COORD_NODE_TOKENS='{"worker-b":"worker-b-secret"}' \
+  npm run dev
+```
+
+### 2. 在设备 B 上以 `tools-only` 模式启动 Worker
+
+```bash
+npm run worker -- \
+  --control-plane ws://<控制面IP>:4600/v1/nodes/connect \
+  --node-id worker-b \
+  --token worker-b-secret \
+  --tools-only \
+  --repos '{"payment-core":"/path/to/payment-core"}' \
+  --max-tool-concurrency 4
+```
+
+### 3. 注册远程只读目标与签发远程客户端 Token
+
+```bash
+# 注册目标（默认拒绝外发，allowExternalModel=true 表示显式授权 A 侧外部模型读取）
+curl -X POST http://127.0.0.1:4600/v1/remote-tools/targets \
+  -H "Authorization: Bearer admin-secret" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "id": "payment-core",
+    "nodeId": "worker-b",
+    "repoId": "payment-core",
+    "ownerUid": "dev-a",
+    "allowedPrincipals": ["dev-a"],
+    "allowExternalModel": true,
+    "enabled": true
+  }'
+
+# 签发仅限 POST /mcp/remote 使用的远程工具 Token（返回一次性明文 aci_rt_*）
+curl -X POST http://127.0.0.1:4600/v1/remote-tools/tokens \
+  -H "Authorization: Bearer admin-secret" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "principalId": "dev-a",
+    "allowedTargets": ["payment-core"],
+    "maxCallsPerDay": 200,
+    "maxBytesPerDay": 5242880
+  }'
+```
+
+### 4. 设备 A 的 MCP 客户端配置示例（Codex / Antigravity）
+
+```json
+{
+  "mcpServers": {
+    "coord-remote-readonly": {
+      "type": "http",
+      "url": "http://<控制面IP>:4600/mcp/remote",
+      "headers": {
+        "Authorization": "Bearer aci_rt_<签发的只读Token>"
+      }
+    }
+  }
+}
+```
+
+### v0.4 新增控制面 API
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `POST` | `/mcp/remote` | 独立远程只读 MCP 端点（仅暴露 5 个只读工具，严格隔离 `aci_rt_*` Token） |
+| `GET` / `POST` | `/v1/remote-tools/targets` | 列出 / 创建或更新远程只读目标授权策略 |
+| `PATCH` | `/v1/remote-tools/targets/:id` | 更新目标开关、`allowExternalModel`、白名单或自动递增 `policy_version` |
+| `POST` / `DELETE` | `/v1/remote-tools/tokens` / `/v1/remote-tools/tokens/:id` | 签发 / 吊销远程只读客户端 Token（`aci_rt_*`） |
+| `GET` | `/v1/remote-tools/calls` | 查询零内容落盘审计记录（`request_id` / `op` / `status` / `elapsed_ms` / `returned_bytes` / `error_code`） |
+| `GET` | `/v1/remote-tools/usage` | 查询按 UTC 自然日统计的配额使用量 |
 
 ## 实测压测报告（`npm run bench`）
 

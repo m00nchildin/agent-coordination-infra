@@ -25,6 +25,15 @@ import {
   type WorkflowRecord,
   type WorkflowState
 } from '../protocol/types.js';
+import {
+  REMOTE_TOOL_LIMITS,
+  type RemoteToolCallRecord,
+  type RemoteToolCallStatus,
+  type RemoteToolOp,
+  type RemoteToolTargetRecord,
+  type RemoteToolTokenRecord,
+  type RemoteToolUsageRecord
+} from '../protocol/remote-tools.js';
 
 export interface AppendEventInput {
   workflowId: string;
@@ -1551,6 +1560,497 @@ export class CoordinationStore {
         .run(tokens, now, principalId);
     });
     return this.getCallerBudget(principalId);
+  }
+
+
+  // =========================================================================
+  // v0.4 Remote Read-Only MCP Tools: Targets, Client Tokens, Quotas & Audit
+  // =========================================================================
+
+  public upsertRemoteToolTarget(params: {
+    id: string;
+    nodeId: string;
+    repoId: string;
+    ownerUid: string;
+    description: string;
+    allowedPrincipals: string[];
+    allowedTeams: string[];
+    allowedOps: RemoteToolOp[];
+    allowExternalModel: boolean;
+    enabled: boolean;
+    expiresAt?: number | null;
+    maxBytesPerCall: number;
+  }): RemoteToolTargetRecord {
+    const now = Date.now();
+    this.immediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO remote_tool_targets (
+            id, node_id, repo_id, owner_uid, description,
+            allowed_principals_json, allowed_teams_json, allowed_ops_json,
+            allow_external_model, enabled, expires_at, policy_version, max_bytes_per_call, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            node_id = excluded.node_id,
+            repo_id = excluded.repo_id,
+            owner_uid = excluded.owner_uid,
+            description = excluded.description,
+            allowed_principals_json = excluded.allowed_principals_json,
+            allowed_teams_json = excluded.allowed_teams_json,
+            allowed_ops_json = excluded.allowed_ops_json,
+            allow_external_model = excluded.allow_external_model,
+            enabled = excluded.enabled,
+            expires_at = excluded.expires_at,
+            policy_version = remote_tool_targets.policy_version + 1,
+            max_bytes_per_call = excluded.max_bytes_per_call,
+            updated_at = excluded.updated_at`
+        )
+        .run(
+          params.id,
+          params.nodeId,
+          params.repoId,
+          params.ownerUid,
+          params.description,
+          JSON.stringify(params.allowedPrincipals),
+          JSON.stringify(params.allowedTeams),
+          JSON.stringify(params.allowedOps),
+          params.allowExternalModel ? 1 : 0,
+          params.enabled ? 1 : 0,
+          params.expiresAt ?? null,
+          params.maxBytesPerCall,
+          now
+        );
+    });
+    return this.getRemoteToolTarget(params.id)!;
+  }
+
+  public getRemoteToolTarget(id: string): RemoteToolTargetRecord | undefined {
+    return this.db
+      .prepare(`SELECT * FROM remote_tool_targets WHERE id = ?`)
+      .get(id) as RemoteToolTargetRecord | undefined;
+  }
+
+  public listRemoteToolTargets(filter?: { nodeId?: string }): RemoteToolTargetRecord[] {
+    if (filter?.nodeId) {
+      return this.db
+        .prepare(`SELECT * FROM remote_tool_targets WHERE node_id = ? ORDER BY id ASC`)
+        .all(filter.nodeId) as RemoteToolTargetRecord[];
+    }
+    return this.db
+      .prepare(`SELECT * FROM remote_tool_targets ORDER BY id ASC`)
+      .all() as RemoteToolTargetRecord[];
+  }
+
+  public disableRemoteToolTarget(id: string): boolean {
+    const now = Date.now();
+    const res = this.immediateTx(() =>
+      this.db
+        .prepare(
+          `UPDATE remote_tool_targets
+           SET enabled = 0, policy_version = policy_version + 1, updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, id)
+    );
+    return res.changes > 0;
+  }
+
+  public issueRemoteToolToken(params: {
+    principalId: string;
+    team: string;
+    ttlMs: number;
+  }): { record: RemoteToolTokenRecord; token: string } {
+    const id = `rtok-${crypto.randomUUID().slice(0, 12)}`;
+    const token = `aci_rt_${crypto.randomBytes(24).toString('base64url')}`;
+    const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+    const now = Date.now();
+    const expiresAt = now + params.ttlMs;
+
+    this.immediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO remote_tool_tokens (id, token_hash, principal_id, team, expires_at, revoked_at, created_at)
+           VALUES (?, ?, ?, ?, ?, NULL, ?)`
+        )
+        .run(id, tokenHash, params.principalId, params.team, expiresAt, now);
+    });
+
+    const record = this.db
+      .prepare(`SELECT * FROM remote_tool_tokens WHERE id = ?`)
+      .get(id) as RemoteToolTokenRecord;
+    return { record, token };
+  }
+
+  public verifyRemoteToolToken(rawToken: string, now = Date.now()): RemoteToolTokenRecord | undefined {
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const row = this.db
+      .prepare(`SELECT * FROM remote_tool_tokens WHERE token_hash = ?`)
+      .get(tokenHash) as RemoteToolTokenRecord | undefined;
+    if (!row) return undefined;
+    if (row.revoked_at !== null) return undefined;
+    if (row.expires_at <= now) return undefined;
+    return row;
+  }
+
+  public revokeRemoteToolToken(tokenId: string): boolean {
+    const res = this.immediateTx(() =>
+      this.db
+        .prepare(`UPDATE remote_tool_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`)
+        .run(Date.now(), tokenId)
+    );
+    return res.changes > 0;
+  }
+
+  public findRecentRemoteToolCallByClientRequestId(
+    principalId: string,
+    clientRequestId: string,
+    windowMs = REMOTE_TOOL_LIMITS.DEDUP_WINDOW_MS,
+    now = Date.now()
+  ): RemoteToolCallRecord | undefined {
+    const cutoff = now - windowMs;
+    return this.db
+      .prepare(
+        `SELECT * FROM remote_tool_calls
+         WHERE principal_id = ? AND client_request_id = ? AND created_at >= ?
+         ORDER BY created_at DESC
+         LIMIT 1`
+      )
+      .get(principalId, clientRequestId, cutoff) as RemoteToolCallRecord | undefined;
+  }
+
+  public recordDeniedRemoteToolCall(params: {
+    requestId: string;
+    principalId: string;
+    team: string;
+    clientRequestId?: string;
+    argsHmac?: string;
+    targetId: string;
+    nodeId?: string | null;
+    repoId?: string | null;
+    op: string;
+    workflowId?: string | null;
+    policyVersion: number;
+    errorCode: string;
+  }): RemoteToolCallRecord {
+    const now = Date.now();
+    const usageDate = new Date(now).toISOString().slice(0, 10);
+    this.immediateTx(() => {
+      this.db
+        .prepare(
+          `INSERT INTO remote_tool_calls (
+            request_id, principal_id, team, client_request_id, args_hmac,
+            target_id, node_id, repo_id, op, workflow_id, policy_version,
+            status, elapsed_ms, scanned_bytes, returned_bytes, reserved_bytes,
+            error_code, settled, usage_date, created_at, finished_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DENIED', 0, 0, 0, 0, ?, 1, ?, ?, ?)`
+        )
+        .run(
+          params.requestId,
+          params.principalId,
+          params.team,
+          params.clientRequestId ?? null,
+          params.argsHmac ?? null,
+          params.targetId,
+          params.nodeId ?? null,
+          params.repoId ?? null,
+          params.op,
+          params.workflowId ?? null,
+          params.policyVersion,
+          params.errorCode,
+          usageDate,
+          now,
+          now
+        );
+    });
+    return this.getRemoteToolCall(params.requestId)!;
+  }
+
+  /**
+   * Atomically validates per-minute rate limit, daily UTC byte budget, per-principal & per-node
+   * concurrency limits, reserves request + maxBytes, and inserts a DISPATCHED call record.
+   * May shrink effective maxBytes if remaining daily budget is smaller than requested.
+   */
+  public reserveRemoteToolCallInTx(params: {
+    requestId: string;
+    principalId: string;
+    team: string;
+    clientRequestId?: string;
+    argsHmac?: string;
+    targetId: string;
+    nodeId: string;
+    repoId: string;
+    op: string;
+    workflowId?: string | null;
+    policyVersion: number;
+    requestedMaxBytes: number;
+    perMinuteLimit?: number;
+    dailyBytesLimit?: number;
+    maxNodeConcurrency?: number;
+    maxPrincipalConcurrency?: number;
+    now?: number;
+  }):
+    | { ok: true; effectiveMaxBytes: number; call: RemoteToolCallRecord }
+    | { ok: false; errorCode: 'RATE_LIMITED' | 'QUOTA_EXCEEDED' | 'CONCURRENCY_LIMIT'; message: string } {
+    const now = params.now ?? Date.now();
+    const iso = new Date(now).toISOString();
+    const usageDate = iso.slice(0, 10);
+    const dayKey = `day:${usageDate}`;
+    const minKey = `min:${iso.slice(0, 16)}`;
+
+    const perMinuteLimit = params.perMinuteLimit ?? REMOTE_TOOL_LIMITS.DEFAULT_PER_MINUTE_LIMIT;
+    const dailyBytesLimit = params.dailyBytesLimit ?? REMOTE_TOOL_LIMITS.DEFAULT_DAILY_BYTES_LIMIT;
+    const maxNodeConcurrency = params.maxNodeConcurrency ?? REMOTE_TOOL_LIMITS.DEFAULT_MAX_NODE_CONCURRENCY;
+    const maxPrincipalConcurrency =
+      params.maxPrincipalConcurrency ?? REMOTE_TOOL_LIMITS.DEFAULT_MAX_PRINCIPAL_CONCURRENCY;
+
+    // 1. Concurrency checks (independent of Agent Run active_slots)
+    const nodeInflight = (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM remote_tool_calls
+           WHERE node_id = ? AND status IN ('RECEIVED', 'AUTHORIZED', 'DISPATCHED')`
+        )
+        .get(params.nodeId) as { cnt: number }
+    ).cnt;
+    if (nodeInflight >= maxNodeConcurrency) {
+      return {
+        ok: false,
+        errorCode: 'CONCURRENCY_LIMIT',
+        message: `Node "${params.nodeId}" reached remote tool concurrency limit (${maxNodeConcurrency})`
+      };
+    }
+
+    const principalInflight = (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM remote_tool_calls
+           WHERE principal_id = ? AND status IN ('RECEIVED', 'AUTHORIZED', 'DISPATCHED')`
+        )
+        .get(params.principalId) as { cnt: number }
+    ).cnt;
+    if (principalInflight >= maxPrincipalConcurrency) {
+      return {
+        ok: false,
+        errorCode: 'CONCURRENCY_LIMIT',
+        message: `Principal "${params.principalId}" reached concurrent tool call limit (${maxPrincipalConcurrency})`
+      };
+    }
+
+    // 2. Per-minute rate check
+    const minRow = this.db
+      .prepare(`SELECT * FROM remote_tool_usage WHERE principal_id = ? AND window_key = ?`)
+      .get(params.principalId, minKey) as RemoteToolUsageRecord | undefined;
+    if ((minRow?.request_count ?? 0) >= perMinuteLimit) {
+      return {
+        ok: false,
+        errorCode: 'RATE_LIMITED',
+        message: `Per-minute remote tool rate limit exceeded (${perMinuteLimit}/min)`
+      };
+    }
+
+    // 3. Daily UTC byte budget check (may shrink effectiveMaxBytes if partially remaining)
+    const dayRow = this.db
+      .prepare(`SELECT * FROM remote_tool_usage WHERE principal_id = ? AND window_key = ?`)
+      .get(params.principalId, dayKey) as RemoteToolUsageRecord | undefined;
+    const consumedOrReserved = (dayRow?.used_bytes ?? 0) + (dayRow?.reserved_bytes ?? 0);
+    const remainingBytes = dailyBytesLimit - consumedOrReserved;
+    if (remainingBytes < 256) {
+      return {
+        ok: false,
+        errorCode: 'QUOTA_EXCEEDED',
+        message: `Daily remote tool byte budget exceeded (${dailyBytesLimit} bytes/day)`
+      };
+    }
+
+    const effectiveMaxBytes = Math.min(params.requestedMaxBytes, remainingBytes);
+
+    // 4. Upsert minute and day usage atomically
+    this.db
+      .prepare(
+        `INSERT INTO remote_tool_usage (principal_id, window_key, request_count, used_bytes, reserved_bytes, updated_at)
+         VALUES (?, ?, 1, 0, 0, ?)
+         ON CONFLICT(principal_id, window_key) DO UPDATE SET
+           request_count = remote_tool_usage.request_count + 1,
+           updated_at = excluded.updated_at`
+      )
+      .run(params.principalId, minKey, now);
+
+    this.db
+      .prepare(
+        `INSERT INTO remote_tool_usage (principal_id, window_key, request_count, used_bytes, reserved_bytes, updated_at)
+         VALUES (?, ?, 1, 0, ?, ?)
+         ON CONFLICT(principal_id, window_key) DO UPDATE SET
+           request_count = remote_tool_usage.request_count + 1,
+           reserved_bytes = remote_tool_usage.reserved_bytes + excluded.reserved_bytes,
+           updated_at = excluded.updated_at`
+      )
+      .run(params.principalId, dayKey, effectiveMaxBytes, now);
+
+    // 5. Insert call record in DISPATCHED state
+    this.db
+      .prepare(
+        `INSERT INTO remote_tool_calls (
+          request_id, principal_id, team, client_request_id, args_hmac,
+          target_id, node_id, repo_id, op, workflow_id, policy_version,
+          status, elapsed_ms, scanned_bytes, returned_bytes, reserved_bytes,
+          error_code, settled, usage_date, created_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DISPATCHED', 0, 0, 0, ?, NULL, 0, ?, ?, NULL)`
+      )
+      .run(
+        params.requestId,
+        params.principalId,
+        params.team,
+        params.clientRequestId ?? null,
+        params.argsHmac ?? null,
+        params.targetId,
+        params.nodeId,
+        params.repoId,
+        params.op,
+        params.workflowId ?? null,
+        params.policyVersion,
+        effectiveMaxBytes,
+        usageDate,
+        now
+      );
+
+    const call = this.getRemoteToolCall(params.requestId)!;
+    return { ok: true, effectiveMaxBytes, call };
+  }
+
+  /**
+   * Single atomic settlement guarded by `settled = 0`.
+   * Releases reserved bytes on the reservation UTC date and charges actual returned bytes.
+   * Returns `{ settledNow: false }` if already settled (e.g., timeout raced with result).
+   */
+  public settleRemoteToolCall(params: {
+    requestId: string;
+    status: Exclude<RemoteToolCallStatus, 'RECEIVED' | 'AUTHORIZED' | 'DISPATCHED'>;
+    elapsedMs: number;
+    scannedBytes: number;
+    returnedBytes: number;
+    errorCode?: string | null;
+  }): { settledNow: boolean; call?: RemoteToolCallRecord } {
+    return this.immediateTx(() => {
+      const existing = this.getRemoteToolCall(params.requestId);
+      if (!existing || existing.settled === 1) {
+        return { settledNow: false, call: existing };
+      }
+
+      const now = Date.now();
+      const res = this.db
+        .prepare(
+          `UPDATE remote_tool_calls
+           SET status = ?,
+               elapsed_ms = ?,
+               scanned_bytes = ?,
+               returned_bytes = ?,
+               error_code = ?,
+               settled = 1,
+               finished_at = ?
+           WHERE request_id = ? AND settled = 0`
+        )
+        .run(
+          params.status,
+          Math.max(0, Math.round(params.elapsedMs)),
+          Math.max(0, Math.round(params.scannedBytes)),
+          Math.max(0, Math.round(params.returnedBytes)),
+          params.errorCode ?? null,
+          now,
+          params.requestId
+        );
+
+      if (res.changes === 0) {
+        return { settledNow: false, call: this.getRemoteToolCall(params.requestId) };
+      }
+
+      // Release reserved_bytes on the original reservation UTC day and add actual returned_bytes
+      const dayKey = `day:${existing.usage_date}`;
+      this.db
+        .prepare(
+          `UPDATE remote_tool_usage
+           SET reserved_bytes = MAX(0, reserved_bytes - ?),
+               used_bytes = used_bytes + ?,
+               updated_at = ?
+           WHERE principal_id = ? AND window_key = ?`
+        )
+        .run(
+          existing.reserved_bytes,
+          Math.max(0, Math.round(params.returnedBytes)),
+          now,
+          existing.principal_id,
+          dayKey
+        );
+
+      return { settledNow: true, call: this.getRemoteToolCall(params.requestId) };
+    });
+  }
+
+  public reconcileInterruptedRemoteToolCalls(): string[] {
+    return this.immediateTx(() => {
+      const pending = this.db
+        .prepare(
+          `SELECT * FROM remote_tool_calls
+           WHERE settled = 0 AND status IN ('RECEIVED', 'AUTHORIZED', 'DISPATCHED')`
+        )
+        .all() as RemoteToolCallRecord[];
+      const ids: string[] = [];
+      const now = Date.now();
+      for (const row of pending) {
+        const res = this.db
+          .prepare(
+            `UPDATE remote_tool_calls
+             SET status = 'INTERRUPTED', error_code = 'INTERRUPTED', settled = 1, finished_at = ?
+             WHERE request_id = ? AND settled = 0`
+          )
+          .run(now, row.request_id);
+        if (res.changes > 0) {
+          this.db
+            .prepare(
+              `UPDATE remote_tool_usage
+               SET reserved_bytes = MAX(0, reserved_bytes - ?), updated_at = ?
+               WHERE principal_id = ? AND window_key = ?`
+            )
+            .run(row.reserved_bytes, now, row.principal_id, `day:${row.usage_date}`);
+          ids.push(row.request_id);
+        }
+      }
+      return ids;
+    });
+  }
+
+  public getRemoteToolCall(requestId: string): RemoteToolCallRecord | undefined {
+    return this.db
+      .prepare(`SELECT * FROM remote_tool_calls WHERE request_id = ?`)
+      .get(requestId) as RemoteToolCallRecord | undefined;
+  }
+
+  public listRemoteToolCalls(filter?: {
+    principalId?: string;
+    targetId?: string;
+    nodeId?: string;
+    limit?: number;
+  }): RemoteToolCallRecord[] {
+    const limit = Math.min(200, Math.max(1, filter?.limit ?? 50));
+    let rows = this.db
+      .prepare(`SELECT * FROM remote_tool_calls ORDER BY created_at DESC LIMIT ?`)
+      .all(limit) as RemoteToolCallRecord[];
+    if (filter?.principalId) {
+      rows = rows.filter((r) => r.principal_id === filter.principalId);
+    }
+    if (filter?.targetId) {
+      rows = rows.filter((r) => r.target_id === filter.targetId);
+    }
+    if (filter?.nodeId) {
+      rows = rows.filter((r) => r.node_id === filter.nodeId);
+    }
+    return rows;
+  }
+
+  public getRemoteToolUsage(principalId: string, windowKey?: string): RemoteToolUsageRecord | undefined {
+    const key = windowKey ?? `day:${this.todayDateStr()}`;
+    return this.db
+      .prepare(`SELECT * FROM remote_tool_usage WHERE principal_id = ? AND window_key = ?`)
+      .get(principalId, key) as RemoteToolUsageRecord | undefined;
   }
 
 }
