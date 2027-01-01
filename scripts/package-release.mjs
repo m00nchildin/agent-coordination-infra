@@ -39,6 +39,10 @@ fs.cpSync(path.join(rootDir, 'dist', 'src'), path.join(stageDir, 'dist', 'src'),
   recursive: true
 });
 
+for (const script of ['install.sh', 'install.ps1']) {
+  fs.copyFileSync(path.join(rootDir, script), path.join(stageDir, script));
+}
+
 // Write clean production-only package.json
 const prodPkg = {
   name: pkg.name,

@@ -241,6 +241,12 @@ CREATE INDEX IF NOT EXISTS idx_remote_tool_calls_inflight_principal
 CREATE INDEX IF NOT EXISTS idx_remote_tool_calls_created
   ON remote_tool_calls(created_at DESC);
 
+CREATE TABLE IF NOT EXISTS paired_workers (
+  node_id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  tools_only INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS remote_tool_usage (
   principal_id   TEXT NOT NULL,
   window_key     TEXT NOT NULL,

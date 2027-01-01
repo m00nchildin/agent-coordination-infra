@@ -27,7 +27,10 @@ import { RemoteToolRouter } from '../runtime/remote-tool-router.js';
 import type { RemoteWsNodeTransport } from '../transport/remote-ws-transport.js';
 import { renderDashboardHtml } from '../ui/dashboard.js';
 
+import { registerPairing, type PairingOptions } from './pairing.js';
+
 export interface ServerOptions {
+  pairing?: PairingOptions;
   apiToken?: string;
   /** Optional dedicated per-node tokens: { [nodeId]: token } for /v1/nodes/connect */
   nodeTokens?: Record<string, string>;
@@ -54,7 +57,18 @@ export async function buildApp(
   // - /v1/nodes/connect accepts dedicated per-node tokens OR legacy apiToken
   // - All other routes preserve existing apiToken semantics (and reject /mcp/remote client tokens)
   app.addHook('onRequest', async (req, reply) => {
-    const pathname = req.url.split('?')[0];
+    const pathname = req.routeOptions.url ?? req.url.split('?')[0];
+    if (pathname === '/v1/pairing' || pathname.startsWith('/v1/pairing/')) {
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.ip) &&
+        /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(req.host);
+      if ((!local && !options.apiToken) || req.headers['x-coord-pairing'] !== '1' ||
+          (req.headers.origin && req.headers.origin !== req.protocol + '://' + req.host)) {
+        return reply.code(403).send({ message: '请从本机控制台或已认证的管理端配对' });
+      }
+      if (!options.pairing || !options.remoteTransport) {
+        return reply.code(503).send({ message: '尚未启用配对，请配置 COORD_PAIR_HOST、COORD_PAIR_CERT 和 COORD_PAIR_KEY 后重启。' });
+      }
+    }
     if (pathname === '/v1/health' || pathname === '/' || pathname === '/ui') return;
 
     // /mcp/remote performs its own strict remote-client token verification
@@ -106,6 +120,10 @@ export async function buildApp(
     }
     return reply.code(500).send({ code: 'INTERNAL_ERROR', message: 'Unexpected internal error' });
   });
+
+  if (options.pairing && options.remoteTransport) {
+    await registerPairing(app, runtime.store, options.remoteTransport, options.pairing, Object.keys(options.nodeTokens ?? {}));
+  }
 
   // Minimal Web Observation Panel
   app.get('/', async (_req, reply) => {

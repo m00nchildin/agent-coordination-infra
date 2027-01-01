@@ -709,6 +709,10 @@ export function renderDashboardHtml(): string {
   }
   .modal h3 { font-size: 18px; font-weight: 600; color: var(--text-strong); }
   .modal label { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; font-weight: 500; color: var(--muted); }
+  #pair-dialog [hidden] { display: none; }
+  #pair-dialog::backdrop { background: rgba(20,30,50,.42); }
+  #pair-dialog label:has(input[type=checkbox]) { flex-direction: row; align-items: center; }
+  #pair-dialog input[type=checkbox] { width: auto; }
   .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 
   @media (max-width: 1180px) {
@@ -846,6 +850,7 @@ export function renderDashboardHtml(): string {
           </div>
           <div style="display:flex;gap:8px;align-items:center;">
             <span class="muted">每 5s 自动同步心跳</span>
+            <button class="primary sm" id="btn-pair">配对设备</button>
             <button id="btn-refresh-nodes" class="sm">立即同步</button>
           </div>
         </div>
@@ -1014,6 +1019,23 @@ export function renderDashboardHtml(): string {
 </div>
 
 <!-- Breakpoint Fork Modal -->
+<dialog id="pair-dialog" style="margin:auto;padding:0;border:0;border-radius:14px;background:transparent;color:inherit;max-width:94vw">
+  <form class="modal" id="pair-form" style="width:min(490px,92vw)">
+    <h3>配对新设备</h3>
+    <label>节点名称 <input id="pair-name" required maxlength="48" pattern="[a-z0-9][a-z0-9_\\-]{0,47}" placeholder="worker-b"></label>
+    <label>目标系统 <select id="pair-os"><option value="sh">macOS / Linux · Bash</option><option value="ps1">Windows · PowerShell</option></select></label>
+    <label><input type="checkbox" id="pair-tools" checked> 仅工具模式（取消勾选后可接收远程任务）</label>
+    <p class="muted">在目标电脑执行一次。命令 30 分钟内有效，请勿公开。同名离线设备重新领取后旧密钥失效。</p>
+    <textarea id="pair-command" rows="5" readonly hidden style="width:100%;font-family:monospace;overflow-wrap:anywhere"></textarea>
+    <div id="pair-status" role="status"></div>
+    <div class="modal-actions">
+      <button type="button" id="pair-close">关闭</button>
+      <button type="button" id="pair-revoke" hidden>撤销命令</button>
+      <button type="button" id="pair-copy" class="primary" hidden>复制命令</button>
+      <button type="submit" id="pair-create" class="primary">生成配对命令</button>
+    </div>
+  </form>
+</dialog>
 <div id="fork-modal" class="modal-backdrop">
   <div class="modal">
     <h3>Breakpoint Fork</h3>
@@ -1151,6 +1173,60 @@ async function api(path, opts = {}) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.message || res.statusText);
   return data;
+}
+
+{
+  const el = key => document.getElementById('pair-' + key);
+  const send = (suffix, opts) => api('/v1/pairing' + suffix, { ...opts, headers: { 'x-coord-pairing': '1' } });
+  const message = text => { el('status').textContent = text; };
+  let invite;
+  function show(item, text) {
+    invite = item;
+    el('command').value = item ? item[el('os').value] : '';
+    for (const id of ['command','copy','revoke']) el(id).hidden = !item;
+    for (const id of ['name','tools']) el(id).disabled = !!item;
+    el('create').hidden = !!item;
+    message(text);
+  }
+  async function check() {
+    const current = invite;
+    if (!current || !el('dialog').open) return;
+    try {
+      const result = await send('/' + current.id);
+      if (invite === current && !result.pending) show(null, '命令已领取或失效。请在设备列表确认是否上线。');
+    } catch (err) { if (invite === current) message(err.message); }
+  }
+  document.getElementById('btn-pair').onclick = () => {
+    if (!el('name').value) el('name').value = 'worker-' + Math.random().toString(36).slice(2,8);
+    el('dialog').showModal();
+    check();
+  };
+  el('close').onclick = () => el('dialog').close();
+  el('os').onchange = () => { if (invite) el('command').value = invite[el('os').value]; };
+  el('form').onsubmit = async event => {
+    event.preventDefault();
+    if (invite || el('create').disabled) return;
+    const body = JSON.stringify({ nodeId: el('name').value, toolsOnly: el('tools').checked });
+    for (const id of ['create','name','tools']) el(id).disabled = true;
+    try {
+      const item = await send('', { method:'POST', body });
+      show(item, '有效至 ' + new Date(item.expiresAt).toLocaleTimeString());
+    } catch (err) { show(null, err.message); }
+    finally { el('create').disabled = false; }
+  };
+  el('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(el('command').value); message('已复制，请在目标电脑的终端执行。'); }
+    catch { el('command').select(); message('请按 Ctrl+C 或 ⌘C 复制。'); }
+  };
+  el('revoke').onclick = async () => {
+    const current = invite;
+    if (!current) return;
+    try {
+      await send('/' + current.id, { method:'DELETE', body:'{}' });
+      if (current === invite) show(null, '命令已撤销。');
+    } catch (err) { if (current === invite) message(err.message); }
+  };
+  setInterval(check, 5000);
 }
 
 function setPill(el, html, cls) {
@@ -1545,7 +1621,7 @@ function renderFleet() {
             '<td style="padding:6px 8px;">' + (c.elapsed_ms != null ? escapeHtml(String(c.elapsed_ms)) + 'ms' : '-') + '</td>' +
             '<td style="padding:6px 8px;">' + escapeHtml(String(c.returned_bytes || 0)) + ' B</td>' +
             '<td style="padding:6px 8px;">' + escapeHtml(c.error_code || '-') + '</td>' +
-          </tr>';
+          '</tr>';
         }).join('') +
         '</tbody></table>';
     }

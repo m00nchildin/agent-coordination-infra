@@ -114,7 +114,7 @@ export class RemoteWsNodeTransport implements NodeTransport {
    * heartbeats, event forwarding, remote tool frames, and disconnect reconciliation.
    * If `boundNodeId` is provided from per-node token auth, the socket may only register as that node.
    */
-  public attachWorkerSocket(socket: WorkerSocketLike, boundNodeId?: string): void {
+  public attachWorkerSocket(socket: WorkerSocketLike, boundNodeId?: string, toolsOnly = false): void {
     let registeredNodeId: string | undefined;
     let connectionId: string | undefined;
 
@@ -133,7 +133,11 @@ export class RemoteWsNodeTransport implements NodeTransport {
         const frame = JSON.parse(buf.toString('utf8')) as WorkerOutboundFrame;
 
         if (frame.type === 'node.register') {
-          if (boundNodeId && frame.nodeId !== boundNodeId) {
+          const reserved = !boundNodeId && this.store.db.prepare(
+            'SELECT 1 FROM paired_workers WHERE node_id = ?'
+          ).get(frame.nodeId);
+          if (registeredNodeId || reserved || (boundNodeId && frame.nodeId !== boundNodeId) ||
+              (toolsOnly && (frame.labels.mode !== 'tools-only' || frame.maxSlots !== 0))) {
             socket.close(4003, 'Node credential mismatch');
             return;
           }
@@ -208,6 +212,8 @@ export class RemoteWsNodeTransport implements NodeTransport {
         }
 
         if (frame.type === 'node.event') {
+          if (toolsOnly || frame.envelope.nodeId !== registeredNodeId ||
+              this.store.getRun(frame.envelope.runId)?.node_id !== registeredNodeId) return;
           this.eventHandler?.(frame.envelope);
           return;
         }

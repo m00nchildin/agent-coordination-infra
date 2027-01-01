@@ -49,6 +49,28 @@ curl -fsSL https://raw.githubusercontent.com/m00nchildin/agent-coordination-infr
 
 仅安装时，将 Bash 命令末尾的 `| bash` 换成 `| bash -s -- install`，或在 PowerShell 命令末尾加 ` -Mode install`。安装器会输出本地路径，可用安装的 Node 直接运行 `dist/src/index.js` 或 `dist/src/worker/daemon.js`。离线启动控制面时请显式指定同一个 `COORD_DB_PATH`。
 
+### 从控制台一键配对设备
+
+控制面需要包含配对功能的源码构建或新版发行包。已发布的 v0.4.0 Worker 可以直接配对。控制面默认关闭配对端口，以下为 Bash 示例，在项目根目录执行，将 IP 换成控制面实际的固定局域网 IPv4 地址。
+
+```bash
+export COORD_PAIR_HOST=192.168.1.20 COORD_PAIR_PORT=4603
+mkdir -p "$HOME/.agent-coordination/tls"
+export COORD_PAIR_CERT="$HOME/.agent-coordination/tls/server.pem"
+export COORD_PAIR_KEY="$HOME/.agent-coordination/tls/server.key"
+# 首次配置时生成一次，后续启动复用同一份证书和私钥
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=$COORD_PAIR_HOST" \
+  -addext "subjectAltName=IP:$COORD_PAIR_HOST" -keyout "$COORD_PAIR_KEY" -out "$COORD_PAIR_CERT"
+npm run build && node dist/src/index.js
+```
+
+1. 仅对可信设备开放 TCP 4603。保持管理端口 4600 仅本机可访问。配对端口只提供一次性脚本领取和 Worker 的 WSS 连接。
+2. 打开本机 http://127.0.0.1:4600/ui，在「设备与 Agent 注册拓扑」点击「配对设备」。选择系统、节点名称和权限。默认仅工具模式，取消勾选会允许控制面向该设备派发任务。
+3. 复制命令到目标电脑的 Bash 或 PowerShell。需要支持公钥固定的 curl、能访问 GitHub Releases 的网络和允许本地脚本运行的终端。安装器会校验发行包并在前台启动 Worker。回到设备列表确认节点在线。
+4. 重连时运行安装目录下的 `paired/<节点名>/connect.sh`（用 bash）或 `connect.ps1`。默认目录为 `~/.agent-coordination` 或 Windows 的 `%LOCALAPPDATA%\agent-coordination`。仅工具模式默认不共享仓库，可在重连脚本后追加 `--repos-config <路径>`。
+
+命令含一次性凭据，30 分钟有效，请勿公开。领取前可撤销，控制面重启或重新生成同名命令也会使旧命令失效。领取后节点独立密钥保存在该设备的 `node.token`，控制面仅保存摘要。离线节点重新领取同名命令会替换旧密钥。请保护私钥和设备目录，证书到期或更换地址后需更新配置并重新配对。
+
 ### 在另一台设备启动只读 Worker
 
 先在控制面配置节点凭证 `COORD_NODE_TOKENS` 和管理凭证 `COORD_API_TOKEN`，通过内网隧道或反向代理提供可达的 WebSocket 地址。下例假设节点名为 `worker-b`，已在设备 B 的环境变量 `COORD_NODE_TOKEN` 中配置其专属凭证。将示例域名替换为实际地址。

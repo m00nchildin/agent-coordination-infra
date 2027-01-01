@@ -1,4 +1,5 @@
 import path from 'node:path';
+import fs from 'node:fs';
 import { AcpAdapter } from './adapters/acp-adapter.js';
 import { ClaudeCodeAdapter } from './adapters/claude-code-adapter.js';
 import { CodexAdapter } from './adapters/codex-adapter.js';
@@ -54,7 +55,16 @@ async function main(): Promise<void> {
 
   runtime.scheduler.startHeartbeatMonitor();
 
+  const pairing = process.env.COORD_PAIR_HOST ? {
+    address: process.env.COORD_PAIR_HOST,
+    port: Number(process.env.COORD_PAIR_PORT ?? 4603),
+    bindAddress: process.env.COORD_PAIR_BIND_HOST,
+    bindPort: process.env.COORD_PAIR_BIND_PORT ? Number(process.env.COORD_PAIR_BIND_PORT) : undefined,
+    cert: fs.readFileSync(process.env.COORD_PAIR_CERT ?? 'server.pem', 'utf8'),
+    key: fs.readFileSync(process.env.COORD_PAIR_KEY ?? 'server.key', 'utf8')
+  } : undefined;
   const app = await buildApp(runtime, {
+    pairing,
     apiToken,
     nodeTokens,
     remoteTransport,
