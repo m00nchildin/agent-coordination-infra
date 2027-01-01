@@ -29,13 +29,55 @@
 
 ## 快速开始
 
-前置要求：**Node.js >= 20 LTS**（推荐 Node 22 LTS）与 **Git**。
+### 一键安装并启动
+
+在用户目录安装最新稳定版，默认在前台启动控制面。打开 [本机控制台](http://127.0.0.1:4600/ui)，按 Ctrl+C 停止。再次执行同一命令会检查最新版本并复用已安装的同版程序。升级前请先停止旧服务。
+
+**macOS Apple Silicon 或 Linux x64（glibc）**，需要 Bash、curl、tar 和 sha256sum 或 shasum。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/m00nchildin/agent-coordination-infra/main/install.sh | bash
+```
+
+**Windows x64**，在 PowerShell 5.1 或 7 中运行。
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/m00nchildin/agent-coordination-infra/main/install.ps1')))
+```
+
+安装器从 GitHub Releases 下载平台离线包并核对 SHA-256。首次运行需要联网。优先复用兼容的 Node.js 22，缺少时从 nodejs.org 下载并校验专用运行时。安装过程无需 Git、npm 或管理员权限。Windows 默认安装到 `%LOCALAPPDATA%\agent-coordination`，其他平台为 `~/.agent-coordination`。通过 `COORD_INSTALL_DIR` 指定目录。各版本独立存放，共用安装根目录的 `coordination.db`，也可用 `COORD_DB_PATH` 指定已有数据库。
+
+仅安装时，将 Bash 命令末尾的 `| bash` 换成 `| bash -s -- install`，或在 PowerShell 命令末尾加 ` -Mode install`。安装器会输出本地路径，可用安装的 Node 直接运行 `dist/src/index.js` 或 `dist/src/worker/daemon.js`。离线启动控制面时请显式指定同一个 `COORD_DB_PATH`。
+
+### 在另一台设备启动只读 Worker
+
+先在控制面配置节点凭证 `COORD_NODE_TOKENS` 和管理凭证 `COORD_API_TOKEN`，通过内网隧道或反向代理提供可达的 WebSocket 地址。下例假设节点名为 `worker-b`，已在设备 B 的环境变量 `COORD_NODE_TOKEN` 中配置其专属凭证。将示例域名替换为实际地址。
+
+在当前目录新建 UTF-8（无 BOM）的 `repos.json`，填入设备 B 上允许共享的实际目录。Windows 路径可使用 `D:/projects/payment-core`。
+
+```json
+[{"repoId":"payment-core","rootDir":"/path/to/payment-core","allowedSubdirs":["src"]}]
+```
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/m00nchildin/agent-coordination-infra/main/install.sh | bash -s -- worker --tools-only --node-id worker-b --control-plane wss://coord.example.com/v1/nodes/connect --repos-config ./repos.json
+```
+
+```powershell
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/m00nchildin/agent-coordination-infra/main/install.ps1'))) -Mode worker -WorkerArgs @('--tools-only','--node-id','worker-b','--control-plane','wss://coord.example.com/v1/nodes/connect','--repos-config','./repos.json')
+```
+
+在控制台的「设备与 Agent」中确认节点在线。访问仓库还需要在控制面注册目标授权并签发远程客户端 Token，详见下文 v0.4 远程只读工具章节。需要完整 Agent 执行能力时，移除 `--tools-only` 和仓库参数，并在设备 B 配置相应 Agent。
+
+### 从源码启动
+
+开发环境使用 **Node.js 22 LTS** 与 **Git**。
 
 ```bash
 # 1. 安装依赖
 npm install
 
-# 2. 类型检查、全量测试（6 个测试套件，共 14 组用例）与编译
+# 2. 类型检查、全量测试与编译
 npm run typecheck
 npm test
 npm run build
@@ -123,7 +165,7 @@ npm run worker -- \
   --node-id worker-b \
   --token worker-b-secret \
   --tools-only \
-  --repos '{"payment-core":"/path/to/payment-core"}' \
+  --repos '[{"repoId":"payment-core","rootDir":"/path/to/payment-core","allowedSubdirs":["src"]}]' \
   --max-tool-concurrency 4
 ```
 
