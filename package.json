@@ -6,12 +6,16 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
+    "start:prod": "node dist/src/index.js",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "bench": "tsx scripts/benchmark.ts",
-    "worker": "tsx src/worker/daemon.ts"
+    "worker": "tsx src/worker/daemon.ts",
+    "worker:prod": "node dist/src/worker/daemon.js",
+    "package": "node scripts/package-release.mjs",
+    "package:offline": "node scripts/package-release.mjs --include-node-modules"
   },
   "dependencies": {
     "@fastify/websocket": "^11.0.1",
