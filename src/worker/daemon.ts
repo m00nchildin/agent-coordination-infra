@@ -1,3 +1,4 @@
+import { openConsole, type Sharing } from './console.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -148,6 +149,8 @@ export class WorkerDaemon {
     }
   }
 
+  public get busy() { return this.activeRunIds.size > 0 || this.activeToolControllers.size > 0; }
+
   public getActiveToolCount(): number {
     return this.activeToolControllers.size;
   }
@@ -218,6 +221,7 @@ export class WorkerDaemon {
     });
 
     ws.on('message', (raw) => {
+      if (this.stopped) return;
       try {
         const frame = JSON.parse(raw.toString('utf8')) as ControlPlaneOutboundFrame;
         if (frame.type === 'node.registered') {
@@ -475,24 +479,34 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     repos = JSON.parse(values.repos) as LocalRepoConfig[];
   }
 
-  const daemon = new WorkerDaemon({
-    controlPlaneUrl,
-    nodeId,
-    apiToken,
-    maxSlots,
-    maxToolConcurrency,
-    mode,
-    repos,
-    labels: extraLabels
-  });
-
-  void daemon.start().then(() => {
-    console.log(
-      `[worker] Connected to ${controlPlaneUrl} as "${nodeId}" (mode=${mode}, maxSlots=${maxSlots}, repos=${repos?.map((r) => r.repoId).join(',') || 'none'})`
-    );
-  });
+  let daemon: WorkerDaemon;
+  const managed = flags.has('console') || (!!process.env.NODE_EXTRA_CA_CERTS && !!process.env.COORD_NODE_TOKEN && !flags.has('no-console'));
+  function prepare(sharing?: Sharing) {
+    const adapters = sharing ? [new CodexAdapter(), new ClaudeCodeAdapter(), new PiAdapter(), new AcpAdapter()]
+      .filter(a => sharing.agents.includes(a.name)) : undefined;
+    const next = new WorkerDaemon({
+      controlPlaneUrl, nodeId, apiToken, maxSlots, maxToolConcurrency, mode, adapters,
+      repos: sharing ? sharing.repos.map(repo => ({
+        ...repo, allowedSubdirs: repo.allowedSubdirs?.includes('.') ? [] : repo.allowedSubdirs
+      })) : repos,
+      labels: sharing ? { ...extraLabels, agents: sharing.agents, mode } : extraLabels
+    });
+    return () => {
+      if (daemon) void daemon.stop();
+      daemon = next;
+      void next.start().then(() => console.log('[worker] Connected as ' + nodeId + ' (' + mode + ')'))
+        .catch(() => console.warn('[worker] Connection unavailable, retrying'));
+    };
+  }
+  const panel = managed ? await openConsole({
+    nodeId, url: controlPlaneUrl, mode, port: Number(values['console-port'] || 4605),
+    initial: repos ?? [], apply: prepare,
+    status: () => ({ online: !!daemon?.getConnectionId(), busy: !!daemon?.busy })
+  }) : undefined;
+  prepare(panel?.state)();
 
   const shutdown = async () => {
+    await panel?.app.close();
     await daemon.stop();
     process.exit(0);
   };

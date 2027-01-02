@@ -135,7 +135,7 @@ export async function buildApp(
 
   app.get('/v1/health', async () => ({
     status: 'ok',
-    version: '0.4.0',
+    version: '0.5.0',
     mode: 'hybrid-control-plane'
   }));
 

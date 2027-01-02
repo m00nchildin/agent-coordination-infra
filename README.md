@@ -1,4 +1,20 @@
-# Agent Coordination Infra (v0.4 — Remote Read-Only MCP Tools & Cross-Device Edition)
+# Agent Coordination Infra · v0.5 Worker Console
+
+## 在设备本机管理共享
+
+使用 v0.5 Worker 运行配对生成的 connect.sh 或 connect.ps1，在 **Worker 所在电脑** 打开 http://127.0.0.1:4605 。旧版 v0.4 Worker 需先升级。源码调试可在项目根目录运行：
+
+```bash
+npm run build
+node dist/src/worker/daemon.js --console --tools-only --node-id demo --control-plane ws://127.0.0.1:4600/v1/nodes/connect
+```
+
+- 同一节点只启动一个进程。配对脚本设置了节点令牌和证书时自动启用页面。其他启动方式加 `--console`。可用 `--console-port 4606` 切换端口，或用 `--no-console` 恢复旧版命令行行为（完整模式会加载默认适配器）。
+- 点击「添加仓库」，填写 ID，例如 mac-demo。浏览到项目根目录，授权子目录填写 src。检查本机绝对路径后保存。授权整个目录用单独的点号。移除仓库再保存即可停止共享。控制面仍需单独配置目标和访问权限。
+- 配置保存在用户目录的 `.agent-coordination/sharing`，按控制面地址、节点和运行模式隔离。启动时显式传入的非空仓库列表优先，保存后下次启动请省略 `--repos` 和 `--repos-config` 以沿用页面配置。
+- 仅工具模式不能开放 Agent。完整模式首次进入管理页默认关闭所有 Agent。检测 Codex、Claude Code、Pi 和通过 ACP_AGENT_BIN 指定的 ACP 程序。允许执行任务意味着信任控制面下发命令，目录授权只约束远程只读工具。
+- 页面只监听本机回环地址，信任本机用户。共享配置和根路径只在本机管理，避免在多人共用设备上开启。任务执行期间不能保存。
+
 
 面向异构 Coding Agent 协作同一代码库的 **Headless 跨设备多 Agent 协同运行时控制面（Multi-Agent Coordination Runtime）**。基于 TypeScript + Node.js 22 LTS + Fastify + SQLite WAL 构建，完整覆盖 **v0.1 Phase 1～4** 单机高可靠内核、**v0.2 跨设备协同**（Windows / macOS / Linux 反向 WS Worker 注册、标签调度、断连对账与无共享磁盘 Git Patch 同步）以及 **通用 ACP（Agent Client Protocol）与 Claude Code 适配器扩展**。
 

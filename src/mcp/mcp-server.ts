@@ -279,7 +279,7 @@ export function registerMcpRoutes(app: FastifyInstance, runtime: CoordinatorRunt
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: 'agent-coordination-infra-mcp',
-            version: '0.4.0'
+            version: '0.5.0'
           }
         })
       );
@@ -370,7 +370,7 @@ export function registerRemoteMcpRoutes(
           capabilities: { tools: { listChanged: false } },
           serverInfo: {
             name: 'agent-coordination-infra-remote-readonly-mcp',
-            version: '0.4.0'
+            version: '0.5.0'
           }
         })
       );
@@ -400,7 +400,8 @@ export function registerRemoteMcpRoutes(
           abortController.abort();
         }
       };
-      req.raw.on('close', onClose);
+      // Request close also fires after a normal body read. Watch the response socket instead.
+      reply.raw.on('close', onClose);
 
       try {
         if (toolName === 'coord_remote_catalog') {
@@ -499,7 +500,7 @@ export function registerRemoteMcpRoutes(
           )
         );
       } finally {
-        req.raw.off('close', onClose);
+        reply.raw.off('close', onClose);
       }
     }
 
